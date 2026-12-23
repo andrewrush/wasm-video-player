@@ -1,4 +1,5 @@
 const $ = (sel) => document.querySelector(sel);
+const APP_VERSION = "v18.1";
 
 const state = {
   ffmpeg: null, ffmpegReady: false, currentFile: null, currentFileName: "",
@@ -191,6 +192,7 @@ function stopProcessing() {
 async function initFfmpeg() {
   setStatus("loading", "Диагностика файлов...");
   els.diagPanel.style.display = "block"; els.diagContent.innerHTML = "";
+  diag("Версия приложения: " + APP_VERSION); appendLog("[App] " + APP_VERSION);
   // Каталог страницы (а не весь URL): работает и для /wasm-video-player/,
   // и для /wasm-video-player/index.html
   const base = new URL(".", location.href).href.replace(/\/$/, "");
@@ -523,6 +525,7 @@ async function legacyFullTranscode(file) {
     console.log("readFile OK, размер=" + formatBytes(blob.size)); appendLog("readFile OK, размер=" + formatBytes(blob.size));
     console.log("Blob создан, URL=" + state.transcodedBlobUrl); appendLog("Blob создан, URL=" + state.transcodedBlobUrl);
     showStats({ "Имя файла": file.name, "Размер оригинала": formatBytes(file.size), "Размер после транскода": formatBytes(blob.size), Режим: "FFmpeg WASM legacy → H.264/AAC" });
+    hideDecoderOverlay();
     setStatus("ready", "✅ Транскодировано и воспроизводится"); setupWebgl();
     console.log("=== legacyFullTranscode SUCCESS ==="); appendLog("=== legacyFullTranscode SUCCESS ===");
     return true;
