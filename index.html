@@ -11,7 +11,7 @@
   <div class="container">
     <header>
       <h1>🎬 WASM Video Player</h1>
-      <div class="subtitle">MKV · HEVC · AVI · MOV · WebM · MP4 · LIVE-транскод · GPU + WASM · <span id="app-version">v19.0</span></div>
+      <div class="subtitle">MKV · HEVC · AVI · MOV · WebM · MP4 · LIVE-транскод · GPU + WASM · <span id="app-version">v19.1</span></div>
       <div id="status-bar" class="status loading">Загрузка...</div>
     </header>
 
@@ -42,6 +42,10 @@
         <p>Попробуйте транскодировать через FFmpeg WASM</p>
         <button id="btn-decoder-ffmpeg" class="decoder-btn">🔄 Транскодировать</button>
       </div>
+    </div>
+
+    <div id="live-pref-row" class="live-pref-row" style="display:none">
+      <button id="btn-live-toggle" class="live-pref-btn" type="button" aria-pressed="true" aria-controls="live-badge" title="Скрыть плашку LIVE на видео">👁 Скрыть плашку LIVE</button>
     </div>
 
     <div id="stats-panel" class="panel" style="display:none">
