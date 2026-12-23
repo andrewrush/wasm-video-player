@@ -11,7 +11,7 @@
   <div class="container">
     <header>
       <h1>🎬 WASM Video Player</h1>
-      <div class="subtitle">MKV · HEVC · AVI · MOV · WebM · MP4 + WebGL · <span id="app-version">v18.1</span></div>
+      <div class="subtitle">MKV · HEVC · AVI · MOV · WebM · MP4 · LIVE-транскод · GPU + WASM · <span id="app-version">v19.0</span></div>
       <div id="status-bar" class="status loading">Загрузка...</div>
     </header>
 
@@ -29,6 +29,9 @@
     <div id="player-wrapper" class="player-wrapper" data-mode="placeholder">
       <video id="video-player" controls playsinline></video>
       <canvas id="webgl-canvas"></canvas>
+      <div id="live-badge" class="live-badge" style="display:none" role="status" aria-live="polite">
+        <span class="live-dot"></span><span id="live-text">LIVE-транскод</span>
+      </div>
       <div id="placeholder" class="placeholder">
         <div>🎥 Выберите видеофайл</div>
         <div class="hint">Поддерживаются все популярные форматы</div>
@@ -67,23 +70,142 @@
     </div>
 
     <div id="ffmpeg-panel" class="panel" style="display:none">
-      <h3>⚙️ FFmpeg WASM</h3>
+      <h3>🎛 Конвертер и инструменты</h3>
+      <div id="engine-info" class="engine-info"></div>
       <div class="btn-group">
-        <button id="btn-transcode" disabled>🔄 MP4</button>
+        <button id="btn-transcode" disabled title="Быстрое сохранение в MP4 с текущими настройками">🔄 MP4</button>
         <button id="btn-thumbs" disabled>🖼 Скриншоты</button>
         <button id="btn-gif" disabled>🎞 GIF</button>
         <button id="btn-info" disabled>📋 Инфо</button>
         <button id="btn-stop" disabled>⏹ Стоп</button>
       </div>
+      <details id="converter-box" class="converter-box" open>
+        <summary>
+          <span>🚀 Гибридная конвертация</span>
+          <span class="converter-hint">MediaRecorder/Canvas (GPU) + FFmpeg WASM</span>
+        </summary>
+        <div class="preset-row">
+          <span class="preset-label">Пресеты:</span>
+          <button type="button" class="preset-btn" data-preset="youtube">📺 YouTube 1080p</button>
+          <button type="button" class="preset-btn" data-preset="instagram">📱 Instagram</button>
+          <button type="button" class="preset-btn" data-preset="compact">🗜 Компактный</button>
+          <button type="button" class="preset-btn" data-preset="audio">🎵 Только аудио</button>
+          <button type="button" class="preset-btn" data-preset="gif">🎞 GIF</button>
+        </div>
+        <div class="settings-grid">
+          <div class="setting-group">
+            <label for="format-select">Формат выхода</label>
+            <select id="format-select">
+              <option value="mp4-h264" selected>MP4 (H.264)</option>
+              <option value="mp4-remux">🗜 MP4 Remux (без перекодирования)</option>
+              <option value="webm-vp9">WebM (VP9)</option>
+              <option value="webm-vp8">WebM (VP8)</option>
+              <option value="mp3">MP3 (только аудио)</option>
+              <option value="aac">AAC (только аудио)</option>
+              <option value="wav">WAV (только аудио)</option>
+              <option value="gif">GIF (анимация)</option>
+            </select>
+          </div>
+          <div class="setting-group">
+            <label for="resolution-select">Разрешение</label>
+            <select id="resolution-select">
+              <option value="original">Оригинал</option>
+              <option value="1920:1080">Full HD (1080p)</option>
+              <option value="1280:720">HD (720p)</option>
+              <option value="854:480">480p</option>
+              <option value="640:360">360p</option>
+              <option value="1080:1920">Вертикальное 9:16 (1080×1920)</option>
+            </select>
+          </div>
+          <div class="setting-group">
+            <label for="fps-select">FPS</label>
+            <select id="fps-select">
+              <option value="original" selected>Оригинал</option>
+              <option value="60">60</option>
+              <option value="30">30</option>
+              <option value="24">24 (кино)</option>
+              <option value="15">15</option>
+              <option value="10">10 (GIF)</option>
+            </select>
+          </div>
+          <div class="setting-group">
+            <label for="video-bitrate-select">Битрейт видео</label>
+            <select id="video-bitrate-select">
+              <option value="8000000">8 Mbps (высокое)</option>
+              <option value="5000000" selected>5 Mbps (хорошее)</option>
+              <option value="2500000">2.5 Mbps (среднее)</option>
+              <option value="1000000">1 Mbps (компактное)</option>
+              <option value="500000">500 kbps (максимум сжатия)</option>
+            </select>
+          </div>
+          <div class="setting-group">
+            <label for="audio-bitrate-select">Битрейт аудио</label>
+            <select id="audio-bitrate-select">
+              <option value="128k">128 kbps</option>
+              <option value="192k" selected>192 kbps</option>
+              <option value="256k">256 kbps</option>
+              <option value="320k">320 kbps</option>
+            </select>
+          </div>
+          <div class="setting-group">
+            <label>Обрезка (сек)</label>
+            <div class="trim-row">
+              <input type="number" id="trim-start" placeholder="0" min="0" step="0.1">
+              <span>—</span>
+              <input type="number" id="trim-end" placeholder="конец" min="0" step="0.1">
+            </div>
+          </div>
+          <div class="setting-group">
+            <label>🎯 Целевой размер</label>
+            <div class="target-row">
+              <label class="check-inline"><input type="checkbox" id="use-target-size"> Авто-битрейт</label>
+              <input type="number" id="target-size" placeholder="10" min="0.1" step="0.1">
+              <select id="target-size-unit">
+                <option value="mb">MB</option>
+                <option value="gb">GB</option>
+              </select>
+            </div>
+            <div id="target-size-info" class="target-size-info"></div>
+          </div>
+          <div class="setting-group">
+            <label>Дополнительно</label>
+            <div class="check-group">
+              <label><input type="checkbox" id="strip-audio"> Без аудио</label>
+              <label><input type="checkbox" id="faststart" checked> Fast start</label>
+              <label><input type="checkbox" id="force-wasm"> 🐢 Только FFmpeg WASM (без GPU)</label>
+            </div>
+          </div>
+          <div class="setting-group" id="cover-group" style="display:none">
+            <label>🖼 Обложка для MP3</label>
+            <div class="cover-row">
+              <input type="file" id="cover-input" accept="image/*" hidden>
+              <button type="button" id="btn-cover" class="preset-btn">📷 Выбрать обложку</button>
+              <span id="cover-name" class="cover-name"></span>
+            </div>
+          </div>
+        </div>
+        <div class="convert-actions">
+          <button id="btn-convert" class="primary-btn" disabled>🚀 Конвертировать</button>
+          <span id="convert-hint" class="convert-hint"></span>
+        </div>
+      </details>
       <div id="progress" class="progress" style="display:none">
         <div class="progress-bar"><div id="progress-fill"></div></div>
         <span id="progress-text">0%</span>
       </div>
+      <div id="progress-detail" class="progress-detail"></div>
+      <div id="progress-speed" class="progress-speed"></div>
       <div class="log-toolbar">
         <button id="btn-copy-logs" class="copy-logs-btn">📋 Копировать логи</button>
         <span id="copy-feedback" class="copy-feedback"></span>
       </div>
       <pre id="log-output" class="log"></pre>
+    </div>
+
+    <!-- Скрытые (вне экрана, но рендерятся) элементы для GPU-пути конвертации (MediaRecorder + Canvas) -->
+    <div style="position:absolute;left:-9999px;top:0;width:2px;height:2px;overflow:hidden;opacity:0;pointer-events:none" aria-hidden="true">
+      <video id="export-video" crossorigin="anonymous" playsinline muted></video>
+      <canvas id="export-canvas"></canvas>
     </div>
 
     <div id="result-panel" class="panel" style="display:none">
@@ -97,7 +219,7 @@
     </div>
 
     <footer>
-      <div>Вдохновлено <a href="https://github.com/movi-player" target="_blank">movi-player</a></div>
+      <div>Вдохновлено <a href="https://github.com/movi-player" target="_blank">movi-player</a> · гибридный экспорт: <a href="https://andrewrush.github.io/hybrid-video-converter/" target="_blank" rel="noopener">hybrid-video-converter</a></div>
       <div class="footer-links">
         <a href="https://github.com/andrewrush/wasm-video-player" target="_blank">GitHub Repo</a>
         <a href="https://andrewrush.github.io/wasm-video-player/" target="_blank">🌐 GitHub Pages</a>
