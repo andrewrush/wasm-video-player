@@ -4,6 +4,7 @@ const state = {
   ffmpeg: null, ffmpegReady: false, currentFile: null, currentFileName: "",
   currentFileData: null, isTranscoded: false, transcodedBlobUrl: null,
   webglFilter: null, useWebgl: false,
+  processing: false, fileId: 0,
 };
 
 const els = {
@@ -17,6 +18,7 @@ const els = {
   progress: $("#progress"), progressFill: $("#progress-fill"), progressText: $("#progress-text"),
   logOutput: $("#log-output"), resultPanel: $("#result-panel"), resultContent: $("#result-content"),
   thumbsPanel: $("#thumbs-panel"), thumbsGrid: $("#thumbs-grid"), decoderOverlay: $("#decoder-overlay"),
+  btnDecoder: $("#btn-decoder-ffmpeg"),
 };
 
 const NEEDS_TRANSCODE_EXTS = new Set([
@@ -55,10 +57,17 @@ function resetProgress() {
 }
 
 function enableButtons(enabled) {
+  const free = enabled && !state.processing && !!state.currentFile;
   [els.btnTranscode, els.btnThumbs, els.btnGif, els.btnInfo].forEach((btn) => {
-    btn.disabled = !enabled || !state.currentFile;
+    btn.disabled = !free;
   });
-  if (els.btnStop) els.btnStop.disabled = !enabled;
+  if (els.btnStop) els.btnStop.disabled = !(enabled && state.processing);
+  if (els.btnDecoder) els.btnDecoder.disabled = state.processing;
+}
+
+function setProcessing(on) {
+  state.processing = !!on;
+  enableButtons(state.ffmpegReady);
 }
 
 async function copyLogs() {
@@ -122,25 +131,35 @@ function setupEvents() {
       btn.classList.add("active"); state.webglFilter.setFilter(btn.dataset.filter);
     });
   });
-  const btnDecoder = $("#btn-decoder-ffmpeg");
-  if (btnDecoder) {
-    btnDecoder.addEventListener("click", () => {
-      els.decoderOverlay.style.display = "none";
+  if (els.btnDecoder) {
+    els.btnDecoder.addEventListener("click", () => {
+      if (state.processing) return;
+      hideDecoderOverlay();
       if (state.currentFile && state.ffmpegReady) tryFfmpegFallback(state.currentFile);
     });
   }
   els.video.addEventListener("error", (e) => {
+    // Ошибки во время смены src / стриминга / транскодирования не показываем:
+    // ими управляет pipeline, иначе поверх уже готового видео остаётся overlay.
+    if (state.processing) {
+      console.log("[Video] error ignored while processing");
+      return;
+    }
     const err = els.video.error;
+    if (!err || err.code === MediaError.MEDIA_ERR_ABORTED) return;
     let msg = "Ошибка воспроизведения";
-    if (err) {
-      switch (err.code) {
-        case MediaError.MEDIA_ERR_ABORTED: msg = "Воспроизведение прервано"; break;
-        case MediaError.MEDIA_ERR_NETWORK: msg = "Ошибка сети"; break;
-        case MediaError.MEDIA_ERR_DECODE: msg = "Ошибка декодирования"; break;
-        case MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED: msg = "Формат не поддерживается"; break;
-      }
+    switch (err.code) {
+      case MediaError.MEDIA_ERR_NETWORK: msg = "Ошибка сети"; break;
+      case MediaError.MEDIA_ERR_DECODE: msg = "Ошибка декодирования"; break;
+      case MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED: msg = "Формат не поддерживается"; break;
     }
     diag("❌ HTML5 Video: " + msg); setStatus("error", "❌ " + msg); showDecoderOverlay(msg);
+  });
+  // Если видео реально загрузилось и играет — overlay с ошибкой больше не нужен
+  ["loadeddata", "canplay", "playing"].forEach((ev) => {
+    els.video.addEventListener(ev, () => {
+      if (!els.video.error) hideDecoderOverlay();
+    });
   });
 }
 
@@ -172,7 +191,9 @@ function stopProcessing() {
 async function initFfmpeg() {
   setStatus("loading", "Диагностика файлов...");
   els.diagPanel.style.display = "block"; els.diagContent.innerHTML = "";
-  const base = location.href.replace(/\/$/, "");
+  // Каталог страницы (а не весь URL): работает и для /wasm-video-player/,
+  // и для /wasm-video-player/index.html
+  const base = new URL(".", location.href).href.replace(/\/$/, "");
   const coreURL = base + "/js/ffmpeg/ffmpeg-core.js";
   const wasmURL = base + "/js/ffmpeg/ffmpeg-core.wasm";
   diag("Base URL: " + base);
@@ -225,6 +246,7 @@ function needsTranscode(file) {
 
 async function handleFile(file) {
   if (!file) return;
+  state.fileId = (state.fileId || 0) + 1;
   state.currentFile = file; state.currentFileName = file.name; state.isTranscoded = false;
   if (state.transcodedBlobUrl) { URL.revokeObjectURL(state.transcodedBlobUrl); state.transcodedBlobUrl = null; }
   hideDecoderOverlay();
@@ -266,10 +288,29 @@ function setupWebgl() {
   } catch (e) { console.warn("WebGL init failed:", e); }
 }
 
+// Разбор метаданных входа через `ffmpeg -i`: длительность, наличие видео/аудио.
+// Нужен до создания MSE SourceBuffer, чтобы не объявлять аудиокодек для
+// видео без звуковой дорожки (из-за этого appendBuffer падал и запускался
+// повторный полный транскод).
+async function probeMedia(inputName) {
+  const before = els.logOutput.textContent.length;
+  try { await state.ffmpeg.exec(["-i", inputName]); } catch (_) {}
+  const text = els.logOutput.textContent.slice(before);
+  const d = text.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  const duration = d ? parseInt(d[1], 10) * 3600 + parseInt(d[2], 10) * 60 + parseFloat(d[3]) : 0;
+  const hasVideo = /Stream #\d+:\d+.*?: Video:/.test(text);
+  const hasAudio = /Stream #\d+:\d+.*?: Audio:/.test(text);
+  return { duration, hasVideo, hasAudio, log: text };
+}
+
 async function tryFfmpegFallback(file) {
   console.log("=== tryFfmpegFallback START ==="); appendLog("=== tryFfmpegFallback START ===");
+  if (state.processing) { diag("⚠️ Обработка уже выполняется"); console.log("⚠️ Обработка уже выполняется"); return; }
+  if (!state.ffmpegReady) { diag("❌ FFmpeg не готов"); console.log("❌ FFmpeg не готов"); return; }
+  const fileId = state.fileId;
+  setProcessing(true);
+  hideDecoderOverlay();
   try {
-    if (!state.ffmpegReady) { diag("❌ FFmpeg не готов"); console.log("❌ FFmpeg не готов"); return; }
     diag("✅ FFmpeg готов"); console.log("✅ FFmpeg готов");
     const inputName = "input" + ext(file.name);
     diag("Проверка файла в FFmpeg FS: " + inputName); console.log("Проверка файла в FFmpeg FS: " + inputName);
@@ -282,30 +323,56 @@ async function tryFfmpegFallback(file) {
       await state.ffmpeg.writeFile(inputName, state.currentFileData);
       diag("✅ Файл записан в FFmpeg FS"); console.log("✅ Файл записан в FFmpeg FS");
     }
+    if (fileId !== state.fileId) return;
     diag("Режим=streaming (всегда MSE), размер=" + formatBytes(file.size));
     console.log("Режим=streaming (всегда MSE), размер=" + formatBytes(file.size));
-    const ok = await streamingPipeline(inputName);
-    if (ok) { console.log("=== tryFfmpegFallback END (streaming OK) ==="); appendLog("=== tryFfmpegFallback END (streaming OK) ==="); return; }
+    const ok = await streamingPipeline(inputName, fileId);
+    if (fileId !== state.fileId) return;
+    if (ok) {
+      hideDecoderOverlay();
+      console.log("=== tryFfmpegFallback END (streaming OK) ==="); appendLog("=== tryFfmpegFallback END (streaming OK) ===");
+      return;
+    }
     diag("⚠️ Стриминг не удался, fallback на legacy..."); console.log("⚠️ Стриминг не удался, fallback на legacy...");
-    await legacyFullTranscode(file);
+    const legacyOk = await legacyFullTranscode(file);
+    if (fileId !== state.fileId) return;
+    if (legacyOk) hideDecoderOverlay();
+    else showDecoderOverlay("Не удалось транскодировать видео");
     console.log("=== tryFfmpegFallback END (legacy fallback) ==="); appendLog("=== tryFfmpegFallback END (legacy fallback) ===");
   } catch (e) {
     console.error("❌ tryFfmpegFallback EXCEPTION:", e); appendLog("❌ tryFfmpegFallback EXCEPTION: " + e.message);
-    if (e.stack) appendLog("STACK: " + e.stack); setStatus("error", "❌ Ошибка fallback: " + e.message); throw e;
+    if (e.stack) appendLog("STACK: " + e.stack);
+    if (fileId === state.fileId) {
+      setStatus("error", "❌ Ошибка fallback: " + e.message);
+      showDecoderOverlay("Ошибка транскодирования");
+    }
+  } finally {
+    setProcessing(false);
+    enableButtons(state.ffmpegReady);
   }
 }
 
-/* ===== Streaming Pipeline — v17: append FULL chunk (init+media together) ===== */
-async function streamingPipeline(inputName) {
+/* ===== Streaming Pipeline — v18: AUDIO-OPTIONAL MSE + full chunk ===== */
+async function streamingPipeline(inputName, fileId) {
   console.log("=== streamingPipeline START ==="); appendLog("=== streamingPipeline START ===");
   const SEG_DURATION = 10;
-  const mimeCodec = 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"';
   let ms = null, sb = null, sourceUrl = null;
 
   try {
     console.log("[SP] checking MediaSource..."); appendLog("[SP] checking MediaSource...");
     if (!window.MediaSource) throw new Error("MediaSource API not available");
     console.log("[SP] MediaSource exists"); appendLog("[SP] MediaSource exists");
+
+    // Сначала узнаём, есть ли в файле аудио и какая длительность
+    const meta = await probeMedia(inputName);
+    if (fileId !== undefined && fileId !== state.fileId) throw new Error("Файл заменён");
+    if (!meta.hasVideo) throw new Error("В файле нет видеодорожки");
+    const mimeCodec = meta.hasAudio
+      ? 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"'
+      : 'video/mp4; codecs="avc1.42E01E"';
+    diag("Вход: " + (meta.hasAudio ? "видео+аудио" : "только видео (без звука)"));
+    console.log("[SP] hasVideo=" + meta.hasVideo + " hasAudio=" + meta.hasAudio + " mime=" + mimeCodec);
+    appendLog("[SP] hasAudio=" + meta.hasAudio + ", mime=" + mimeCodec);
     if (!MediaSource.isTypeSupported(mimeCodec)) throw new Error("MIME not supported: " + mimeCodec);
     console.log("[SP] MIME supported: " + mimeCodec); appendLog("[SP] MIME supported: " + mimeCodec);
 
@@ -336,17 +403,14 @@ async function streamingPipeline(inputName) {
     console.log("[SP] addSourceBuffer OK, mode=segments"); appendLog("[SP] addSourceBuffer OK, mode=segments");
 
     console.log("[SP] IN=" + inputName + ", D=" + SEG_DURATION); appendLog("[SP] IN=" + inputName + ", D=" + SEG_DURATION);
-    let duration = 60;
-    try { await state.ffmpeg.exec(["-i", inputName]); } catch (_) {}
-    const logText = els.logOutput.textContent;
-    const durMatch = logText.match(/Duration: (\d+):(\d+):(\d+\.\d+)/);
-    if (durMatch) duration = parseInt(durMatch[1]) * 3600 + parseInt(durMatch[2]) * 60 + parseFloat(durMatch[3]);
+    const duration = meta.duration > 0 ? meta.duration : 60;
     console.log("[SP] duration=" + duration.toFixed(1) + "s"); appendLog("[SP] duration=" + duration.toFixed(1) + "s");
 
     const numSegs = Math.ceil(duration / SEG_DURATION);
     console.log("[SP] numSegs=" + numSegs); appendLog("[SP] numSegs=" + numSegs);
 
     for (let i = 0; i < numSegs; i++) {
+      if (fileId !== undefined && fileId !== state.fileId) throw new Error("Файл заменён");
       const start = i * SEG_DURATION;
       const segName = "seg_" + i + ".mp4";
       console.log("[SP] === Чанк T=" + start + " ==="); appendLog("[SP] === Чанк T=" + start + " ===");
@@ -354,14 +418,15 @@ async function streamingPipeline(inputName) {
       setStatus("transcoding", "🔄 Стриминг чанк " + (i + 1) + "/" + numSegs + "...");
 
       console.log("[SP] exec ffmpeg chunk..."); appendLog("[SP] exec ffmpeg chunk...");
+      const chunkArgs = [
+        "-y", "-ss", String(start), "-i", inputName,
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+        ...(meta.hasAudio ? ["-c:a", "aac", "-b:a", "128k"] : ["-an"]),
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-t", String(SEG_DURATION), "-f", "mp4", segName,
+      ];
       try {
-        await state.ffmpeg.exec([
-          "-ss", String(start), "-i", inputName,
-          "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-          "-c:a", "aac", "-b:a", "128k",
-          "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-          "-t", String(SEG_DURATION), "-f", "mp4", segName,
-        ]);
+        await state.ffmpeg.exec(chunkArgs);
         console.log("[SP] exec OK"); appendLog("[SP] exec OK");
       } catch (execErr) {
         console.error("[SP] exec FAILED:", execErr); appendLog("[SP] ❌ exec FAILED: " + execErr.message);
@@ -439,6 +504,7 @@ async function streamingPipeline(inputName) {
 
 /* ===== Legacy Full Transcode ===== */
 async function legacyFullTranscode(file) {
+  // Возвращает true при успехе. Не трогает setProcessing — это делает вызывающий.
   const input = "input" + ext(file.name), output = "output_legacy.mp4";
   console.log("=== legacyFullTranscode START ==="); appendLog("=== legacyFullTranscode START ===");
   console.log("input=" + input + ", output=" + output); appendLog("input=" + input + ", output=" + output);
@@ -459,42 +525,59 @@ async function legacyFullTranscode(file) {
     showStats({ "Имя файла": file.name, "Размер оригинала": formatBytes(file.size), "Размер после транскода": formatBytes(blob.size), Режим: "FFmpeg WASM legacy → H.264/AAC" });
     setStatus("ready", "✅ Транскодировано и воспроизводится"); setupWebgl();
     console.log("=== legacyFullTranscode SUCCESS ==="); appendLog("=== legacyFullTranscode SUCCESS ===");
+    return true;
   } catch (e) {
     console.error("❌ legacyFullTranscode ERROR:", e); appendLog("❌ legacyFullTranscode ERROR: " + e.message);
     setStatus("error", "❌ Ошибка транскодирования");
+    return false;
   } finally { resetProgress(); }
 }
 
+// Обёртка для ручных операций: одна операция за раз, кнопки блокируются,
+// повторный клик во время обработки игнорируется.
+async function runExclusive(task) {
+  if (state.processing || !state.ffmpegReady || !state.currentFile) return;
+  const fileId = state.fileId;
+  setProcessing(true);
+  try { await task(fileId); }
+  catch (e) { console.error(e); appendLog("Ошибка: " + e.message); }
+  finally { setProcessing(false); enableButtons(state.ffmpegReady); }
+}
+
 async function transcodeToMp4() {
-  if (!state.ffmpegReady || !state.currentFile) return;
-  hideDecoderOverlay(); await legacyFullTranscode(state.currentFile);
+  return runExclusive(async (fileId) => {
+    hideDecoderOverlay();
+    const ok = await legacyFullTranscode(state.currentFile);
+    if (fileId === state.fileId) {
+      if (ok) hideDecoderOverlay();
+      else showDecoderOverlay("Ошибка транскодирования");
+    }
+  });
 }
 
 async function extractThumbnails() {
-  if (!state.ffmpegReady || !state.currentFile) return;
-  const input = "input" + ext(state.currentFileName);
-  setStatus("transcoding", "🖼 Извлечение скриншотов..."); updateProgress(0);
-  els.thumbsPanel.style.display = "none"; els.thumbsGrid.innerHTML = "";
-  try {
-    let duration = 60;
-    try { await state.ffmpeg.exec(["-i", input]); } catch (e) {}
-    const logText = els.logOutput.textContent;
-    const durMatch = logText.match(/Duration: (\d+):(\d+):(\d+\.\d+)/);
-    if (durMatch) duration = parseInt(durMatch[1]) * 3600 + parseInt(durMatch[2]) * 60 + parseFloat(durMatch[3]);
-    const count = 8, step = duration / (count + 1);
-    for (let i = 1; i <= count; i++) {
-      const time = (step * i).toFixed(2), outName = "thumb_" + i + ".jpg";
-      await state.ffmpeg.exec(["-ss", String(time), "-i", input, "-vframes", "1", "-q:v", "2", "-y", outName]);
-      const data = await state.ffmpeg.readFile(outName);
-      const blob = new Blob([data.buffer], { type: "image/jpeg" });
-      const url = URL.createObjectURL(blob);
-      const div = document.createElement("div"); div.className = "thumb-item";
-      div.innerHTML = `<img src="${url}" alt="thumb"><div class="thumb-label">${formatTime(time)}</div>`;
-      els.thumbsGrid.appendChild(div); updateProgress(Math.round((i / count) * 100));
-    }
-    els.thumbsPanel.style.display = "block"; setStatus("ready", "✅ Скриншоты готовы");
-  } catch (e) { appendLog("Ошибка: " + e.message); setStatus("error", "❌ Ошибка скриншотов"); }
-  finally { resetProgress(); }
+  return runExclusive(async () => {
+    const input = "input" + ext(state.currentFileName);
+    setStatus("transcoding", "🖼 Извлечение скриншотов..."); updateProgress(0);
+    els.thumbsPanel.style.display = "none"; els.thumbsGrid.innerHTML = "";
+    try {
+      const meta = await probeMedia(input);
+      const duration = meta.duration > 0 ? meta.duration : 60;
+      const count = 8, step = duration / (count + 1);
+      for (let i = 1; i <= count; i++) {
+        const time = (step * i).toFixed(2), outName = "thumb_" + i + ".jpg";
+        await state.ffmpeg.exec(["-ss", String(time), "-i", input, "-vframes", "1", "-q:v", "2", "-y", outName]);
+        const data = await state.ffmpeg.readFile(outName);
+        const blob = new Blob([data.buffer], { type: "image/jpeg" });
+        const url = URL.createObjectURL(blob);
+        const div = document.createElement("div"); div.className = "thumb-item";
+        div.innerHTML = `<img src="${url}" alt="thumb"><div class="thumb-label">${formatTime(time)}</div>`;
+        els.thumbsGrid.appendChild(div); updateProgress(Math.round((i / count) * 100));
+      }
+      els.thumbsPanel.style.display = "block"; setStatus("ready", "✅ Скриншоты готовы");
+    } catch (e) { appendLog("Ошибка: " + e.message); setStatus("error", "❌ Ошибка скриншотов"); }
+    finally { resetProgress(); }
+  });
 }
 
 function formatTime(sec) {
@@ -503,35 +586,37 @@ function formatTime(sec) {
 }
 
 async function makeGif() {
-  if (!state.ffmpegReady || !state.currentFile) return;
-  const input = "input" + ext(state.currentFileName), output = "output.gif";
-  setStatus("transcoding", "🎞 Создание GIF..."); updateProgress(0); els.resultPanel.style.display = "none";
-  try {
-    await state.ffmpeg.exec([
-      "-i", input, "-t", "3",
-      "-vf", "fps=10,scale=320:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse=dither=bayer",
-      "-loop", "0", "-y", output,
-    ]);
-    const data = await state.ffmpeg.readFile(output);
-    showResult(data, "image/gif", "preview.gif"); setStatus("ready", "✅ GIF создан");
-  } catch (e) { appendLog("Ошибка: " + e.message); setStatus("error", "❌ Ошибка GIF"); }
-  finally { resetProgress(); }
+  return runExclusive(async () => {
+    const input = "input" + ext(state.currentFileName), output = "output.gif";
+    setStatus("transcoding", "🎞 Создание GIF..."); updateProgress(0); els.resultPanel.style.display = "none";
+    try {
+      await state.ffmpeg.exec([
+        "-i", input, "-t", "3",
+        "-vf", "fps=10,scale=320:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse=dither=bayer",
+        "-loop", "0", "-y", output,
+      ]);
+      const data = await state.ffmpeg.readFile(output);
+      showResult(data, "image/gif", "preview.gif"); setStatus("ready", "✅ GIF создан");
+    } catch (e) { appendLog("Ошибка: " + e.message); setStatus("error", "❌ Ошибка GIF"); }
+    finally { resetProgress(); }
+  });
 }
 
 async function getFfmpegInfo() {
-  if (!state.ffmpegReady || !state.currentFile) return;
-  const input = "input" + ext(state.currentFileName);
-  setStatus("loading", "📋 Анализ файла..."); els.logOutput.textContent = "";
-  try { await state.ffmpeg.exec(["-i", input]); } catch (e) {}
-  const log = els.logOutput.textContent, stats = {};
-  const durMatch = log.match(/Duration: ([^,]+)/); if (durMatch) stats["Длительность"] = durMatch[1].trim();
-  const bitrateMatch = log.match(/bitrate: ([^\s]+)/); if (bitrateMatch) stats["Битрейт"] = bitrateMatch[1];
-  const codecMatch = log.match(/Video: ([^\(]+)/); if (codecMatch) stats["Видео кодек"] = codecMatch[1].trim();
-  const audioMatch = log.match(/Audio: ([^\(]+)/); if (audioMatch) stats["Аудио кодек"] = audioMatch[1].trim();
-  const resMatch = log.match(/(\d{2,5}x\d{2,5})/); if (resMatch) stats["Разрешение"] = resMatch[1];
-  const fpsMatch = log.match(/(\d+(?:\.\d+)?) fps/); if (fpsMatch) stats["FPS"] = fpsMatch[1];
-  if (Object.keys(stats).length > 0) showStats({ "Имя файла": state.currentFileName, ...stats, Режим: state.isTranscoded ? "Транскодировано" : "Оригинал" });
-  setStatus("ready", "✅ Информация получена");
+  return runExclusive(async () => {
+    const input = "input" + ext(state.currentFileName);
+    setStatus("loading", "📋 Анализ файла..."); els.logOutput.textContent = "";
+    const meta = await probeMedia(input);
+    const log = meta.log, stats = {};
+    const durMatch = log.match(/Duration: ([^,]+)/); if (durMatch) stats["Длительность"] = durMatch[1].trim();
+    const bitrateMatch = log.match(/bitrate: ([^\s]+)/); if (bitrateMatch) stats["Битрейт"] = bitrateMatch[1];
+    const codecMatch = log.match(/Video: ([^\(]+)/); if (codecMatch) stats["Видео кодек"] = codecMatch[1].trim();
+    const audioMatch = log.match(/Audio: ([^\(]+)/); if (audioMatch) stats["Аудио кодек"] = audioMatch[1].trim();
+    const resMatch = log.match(/(\d{2,5}x\d{2,5})/); if (resMatch) stats["Разрешение"] = resMatch[1];
+    const fpsMatch = log.match(/(\d+(?:\.\d+)?) fps/); if (fpsMatch) stats["FPS"] = fpsMatch[1];
+    if (Object.keys(stats).length > 0) showStats({ "Имя файла": state.currentFileName, ...stats, Режим: state.isTranscoded ? "Транскодировано" : "Оригинал" });
+    setStatus("ready", "✅ Информация получена");
+  });
 }
 
 function showStats(stats) {

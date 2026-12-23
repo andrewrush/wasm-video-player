@@ -1,5 +1,5 @@
 // Service Worker for WASM Video Player
-const CACHE_NAME = 'wasm-video-player-v29';
+const CACHE_NAME = 'wasm-video-player-v30';
 const FILES_TO_CACHE = [
   './', './index.html', './css/style.css', './js/app.js', './js/webgl-filters.js',
   './js/ffmpeg/ffmpeg.js', './js/ffmpeg/814.ffmpeg.js',
