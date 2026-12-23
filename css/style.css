@@ -455,12 +455,34 @@ footer a:hover { text-decoration: underline; }
   border-radius: 50%;
   background: var(--success);
   flex: none;
-  animation: livePulse 1.1s ease-in-out infinite;
 }
 .live-badge.muted .live-dot { background: var(--warn); }
-@keyframes livePulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.35; transform: scale(0.8); }
+
+/* Кнопка «Скрыть/Показать плашку LIVE» под плеером */
+.live-pref-row {
+  display: flex;
+  justify-content: flex-end;
+  margin: -14px 0 18px;
+}
+.live-pref-btn {
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: color 0.2s, border-color 0.2s, background 0.2s;
+}
+.live-pref-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(88, 166, 255, 0.08);
+}
+.live-pref-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* ===== Engine info ===== */

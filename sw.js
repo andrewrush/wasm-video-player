@@ -1,6 +1,6 @@
 // Service Worker for WASM Video Player
 // Стратегия: network-first (онлайн всегда свежая версия), кеш — запасной вариант офлайн.
-const CACHE_NAME = 'wasm-video-player-v33';
+const CACHE_NAME = 'wasm-video-player-v34';
 const FILES_TO_CACHE = [
   './', './index.html', './css/style.css', './js/app.js', './js/webgl-filters.js',
   './js/ffmpeg/ffmpeg.js', './js/ffmpeg/814.ffmpeg.js',

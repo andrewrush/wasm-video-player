@@ -1,5 +1,7 @@
 const $ = (sel) => document.querySelector(sel);
-const APP_VERSION = "v19.0";
+const APP_VERSION = "v19.1";
+// Настройка «плашка LIVE скрыта» (запоминается в localStorage)
+const LIVE_BADGE_PREF_KEY = "wvp_live_badge_hidden";
 
 // LIVE-стриминг: первый чанк короткий — воспроизведение стартует почти сразу,
 // следующие чанки крупнее (меньше накладных расходов на запуск FFmpeg).
@@ -28,6 +30,7 @@ const state = {
   streaming: false, streamCancelled: false, liveStarted: false, liveMuted: false,
   liveTotalSegs: 0, liveChunksDone: 0, livePlayAttempts: 0, liveStartWall: 0,
   livePlaybackWall: 0, streamingEndWall: 0, liveTimeAtEnd: 0, liveBadgeShown: false,
+  liveBadgeHidden: false,
   // Гибридная конвертация (идеи hybrid-video-converter)
   exporting: false, exportCancelled: false, exportMode: null, progressMode: null,
   exportStartTime: 0, exportDuration: 0,
@@ -40,6 +43,7 @@ const els = {
   dropZone: $("#drop-zone"), fileInput: $("#file-input"), video: $("#video-player"),
   canvas: $("#webgl-canvas"), playerWrapper: $("#player-wrapper"), placeholder: $("#placeholder"),
   liveBadge: $("#live-badge"), liveText: $("#live-text"),
+  livePrefRow: $("#live-pref-row"), btnLiveToggle: $("#btn-live-toggle"),
   statsPanel: $("#stats-panel"), statsGrid: $("#stats-grid"), ffmpegPanel: $("#ffmpeg-panel"),
   webglPanel: $("#webgl-panel"), btnTranscode: $("#btn-transcode"), btnThumbs: $("#btn-thumbs"),
   btnGif: $("#btn-gif"), btnInfo: $("#btn-info"), btnStop: $("#btn-stop"),
@@ -371,6 +375,22 @@ function setupEvents() {
       appendLog("[SP] 🔔 Звук включён");
     });
   }
+  // Скрыть/показать плашку LIVE (настройка запоминается)
+  try { state.liveBadgeHidden = localStorage.getItem(LIVE_BADGE_PREF_KEY) === "1"; } catch (_) {}
+  updateLiveToggle();
+  if (els.btnLiveToggle) {
+    els.btnLiveToggle.addEventListener("click", () => {
+      state.liveBadgeHidden = !state.liveBadgeHidden;
+      try { localStorage.setItem(LIVE_BADGE_PREF_KEY, state.liveBadgeHidden ? "1" : "0"); } catch (_) {}
+      updateLiveToggle();
+      if (state.streaming) {
+        if (state.liveBadgeHidden) hideLiveBadge();
+        else updateLiveBadge();
+      }
+      appendLog("[UI] Плашка LIVE " + (state.liveBadgeHidden ? "скрыта" : "показана"));
+      console.log("[UI] live badge hidden=" + state.liveBadgeHidden);
+    });
+  }
   els.video.addEventListener("error", (e) => {
     // Ошибки во время смены src / стриминга / транскодирования не показываем:
     // ими управляет pipeline, иначе поверх уже готового видео остаётся overlay.
@@ -542,6 +562,7 @@ async function handleFile(file) {
     "Требуется транскод": needsTc ? "Да (FFmpeg WASM)" : "Нет",
   });
   els.placeholder.style.display = "none"; els.video.style.display = "block"; updatePlayerMode();
+  if (els.livePrefRow) els.livePrefRow.style.display = "flex";
   if (!needsTc) {
     state.nativeBlobUrl = URL.createObjectURL(file);
     els.video.src = state.nativeBlobUrl;
@@ -583,12 +604,19 @@ async function probeMedia(inputName) {
 }
 
 /* ===== Плашка LIVE и запуск воспроизведения во время транскодирования ===== */
+function updateLiveToggle() {
+  if (!els.btnLiveToggle) return;
+  const hidden = !!state.liveBadgeHidden;
+  els.btnLiveToggle.textContent = hidden ? "👁 Показать плашку LIVE" : "👁 Скрыть плашку LIVE";
+  els.btnLiveToggle.title = hidden ? "Показать плашку LIVE на видео" : "Скрыть плашку LIVE на видео";
+  els.btnLiveToggle.setAttribute("aria-pressed", hidden ? "false" : "true");
+}
 function showLiveBadge(text, muted) {
   if (!els.liveBadge) return;
   state.liveBadgeShown = true;
-  els.liveBadge.style.display = "inline-flex";
   if (els.liveText && text !== undefined) els.liveText.textContent = text;
   els.liveBadge.classList.toggle("muted", !!muted);
+  els.liveBadge.style.display = state.liveBadgeHidden ? "none" : "inline-flex";
 }
 function hideLiveBadge() { if (els.liveBadge) els.liveBadge.style.display = "none"; }
 function updateLiveBadge(buffering) {
@@ -621,7 +649,7 @@ async function startLivePlayback() {
       state.liveStarted = true; state.liveMuted = true;
       state.livePlaybackWall = Date.now();
       console.log("[SP] ▶ LIVE playback started (muted fallback)");
-      appendLog("[SP] 🔇 Автозапуск со звуком заблокирован — играем без звука (клик по плашке LIVE включит звук)");
+      appendLog("[SP] 🔇 Автозапуск со звуком заблокирован — играем без звука (клик по плашке LIVE включит звук" + (state.liveBadgeHidden ? "; плашка сейчас скрыта — её можно показать кнопкой под плеером" : "") + ")");
     } catch (e2) {
       console.warn("[SP] play() blocked:", e2);
       appendLog("[SP] ⚠️ play() отклонён: " + (e2 && e2.message));
