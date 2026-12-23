@@ -11,7 +11,7 @@
   <div class="container">
     <header>
       <h1>🎬 WASM Video Player</h1>
-      <div class="subtitle">MKV · HEVC · AVI · MOV · WebM · MP4 + WebGL</div>
+      <div class="subtitle">MKV · HEVC · AVI · MOV · WebM · MP4 + WebGL · <span id="app-version">v18.1</span></div>
       <div id="status-bar" class="status loading">Загрузка...</div>
     </header>
 
@@ -110,7 +110,18 @@
   <script src="js/app.js"></script>
   <script>
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('sw.js').catch(() => {});
+      // Если старый Service Worker уступил место новому — перезагружаем страницу,
+      // чтобы сразу загрузить свежий app.js (без «застрявшего» старого кеша).
+      const hadController = !!navigator.serviceWorker.controller;
+      let swRefreshing = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController || swRefreshing) return;
+        swRefreshing = true;
+        location.reload();
+      });
+      navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+        .then((reg) => { if (reg && reg.update) reg.update().catch(() => {}); })
+        .catch(() => {});
     }
   </script>
 </body>
