@@ -1,7 +1,12 @@
 const $ = (sel) => document.querySelector(sel);
-const APP_VERSION = "v19.1";
+const APP_VERSION = "v20.0";
 // Настройка «плашка LIVE скрыта» (запоминается в localStorage)
 const LIVE_BADGE_PREF_KEY = "wvp_live_badge_hidden";
+// Превью кадра на шкале: сколько кадров на чанк и задержка запроса при движении мыши
+const PREVIEW_MAX_FRAMES = 8;
+const PREVIEW_DEBOUNCE_MS = 90;
+const PREVIEW_FRAME_W = 160;
+const PREVIEW_FRAME_H = 90;
 
 // LIVE-стриминг: первый чанк короткий — воспроизведение стартует почти сразу,
 // следующие чанки крупнее (меньше накладных расходов на запуск FFmpeg).
@@ -31,6 +36,15 @@ const state = {
   liveTotalSegs: 0, liveChunksDone: 0, livePlayAttempts: 0, liveStartWall: 0,
   livePlaybackWall: 0, streamingEndWall: 0, liveTimeAtEnd: 0, liveBadgeShown: false,
   liveBadgeHidden: false,
+  // Перемотка по чанкам (v20.0)
+  livePlan: null, liveChunkStates: null, liveActiveChunk: -1, liveCurrentItem: null,
+  liveExecActive: false, liveSeekTarget: null, liveSeekJump: null, livePendingPlaybackSeek: null,
+  liveProgrammaticSeek: null, liveRestartPromise: null, liveSb: null,
+  liveSeekCount: 0, liveSkippedSec: 0, liveRestartCount: 0, liveLastSeekTime: 0,
+  liveRateBaseTime: 0, liveRateBaseWall: 0,
+  currentNeedsTranscode: false,
+  // Превью кадра при наведении на шкалу (отдельный воркер / скрытый video)
+  preview: null,
   // Гибридная конвертация (идеи hybrid-video-converter)
   exporting: false, exportCancelled: false, exportMode: null, progressMode: null,
   exportStartTime: 0, exportDuration: 0,
@@ -64,6 +78,14 @@ const els = {
   coverInput: $("#cover-input"), btnCover: $("#btn-cover"), coverName: $("#cover-name"), coverGroup: $("#cover-group"),
   btnConvert: $("#btn-convert"), convertHint: $("#convert-hint"),
   exportVideo: $("#export-video"), exportCanvas: $("#export-canvas"),
+  // Таймлайн и превью кадра
+  liveTimeline: $("#live-timeline"), timelineTrack: $("#timeline-track"),
+  timelineChunks: $("#timeline-chunks"), timelinePlayhead: $("#timeline-playhead"),
+  timelineHoverLine: $("#timeline-hover-line"), timelineHint: $("#timeline-hint"),
+  timelinePreview: $("#timeline-preview"), previewCanvas: $("#timeline-preview-canvas"),
+  previewPlaceholder: $("#timeline-preview-placeholder"),
+  previewTime: $("#timeline-preview-time"), previewMeta: $("#timeline-preview-meta"),
+  previewVideo: $("#preview-video"),
 };
 
 const NEEDS_TRANSCODE_EXTS = new Set([
@@ -391,6 +413,45 @@ function setupEvents() {
       console.log("[UI] live badge hidden=" + state.liveBadgeHidden);
     });
   }
+  // ===== Таймлайн: перемотка по чанкам, подсказки, превью кадра =====
+  els.video.addEventListener("seeking", () => {
+    if (!state.streaming) { updateTimelinePlayhead(); return; }
+    const t = els.video.currentTime || 0;
+    if (state.liveProgrammaticSeek !== null && Math.abs(t - state.liveProgrammaticSeek) < 0.12) {
+      state.liveProgrammaticSeek = null;
+      return;
+    }
+    handleLiveSeekRequest(t);
+  });
+  ["timeupdate", "seeked", "durationchange", "loadedmetadata"].forEach((ev) => {
+    els.video.addEventListener(ev, () => {
+      updateTimelinePlayhead();
+      if (!state.streaming && !state.livePlan && getTimelineDuration() > 0.05) renderTimelineChunks();
+    });
+  });
+  if (els.timelineTrack) {
+    els.timelineTrack.addEventListener("mousemove", (e) => onTimelineHover(e));
+    els.timelineTrack.addEventListener("mouseleave", () => hideTimelinePreview());
+    els.timelineTrack.addEventListener("click", (e) => {
+      const dur = getTimelineDuration();
+      if (!(dur > 0.05)) return;
+      seekFromTimeline(timelineTimeFromClientX(e.clientX));
+    });
+    els.timelineTrack.addEventListener("keydown", (e) => {
+      const dur = getTimelineDuration();
+      if (!(dur > 0.05)) return;
+      const cur = els.video.currentTime || 0;
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        const delta = (e.shiftKey ? 5 : 1) * (e.key === "ArrowRight" ? 1 : -1);
+        seekFromTimeline(Math.max(0, Math.min(dur - 0.05, cur + delta)));
+      } else if (e.key === "Home") {
+        e.preventDefault(); seekFromTimeline(0);
+      } else if (e.key === "End") {
+        e.preventDefault(); seekFromTimeline(Math.max(0, dur - 0.05));
+      }
+    });
+  }
   els.video.addEventListener("error", (e) => {
     // Ошибки во время смены src / стриминга / транскодирования не показываем:
     // ими управляет pipeline, иначе поверх уже готового видео остаётся overlay.
@@ -420,6 +481,8 @@ function setupEvents() {
       state.videoDuration = els.video.duration;
       updateTargetSizeInfo();
     }
+    renderTimelineChunks();
+    updateTimelinePlayhead();
   });
   els.video.addEventListener("waiting", () => {
     if (state.streaming) updateLiveBadge(true);
@@ -548,6 +611,10 @@ async function handleFile(file) {
   state.fsInputName = null; state.videoDuration = 0;
   state.streamCancelled = false; state.exportCancelled = false;
   state.streaming = false; state.liveStarted = false; state.liveMuted = false; state.livePlayAttempts = 0;
+  state.liveSeekTarget = null; state.liveSeekJump = null; state.livePendingPlaybackSeek = null;
+  state.liveProgrammaticSeek = null; state.liveRestartPromise = null; state.liveSb = null;
+  state.liveCurrentItem = null; state.liveExecActive = false; state.liveActiveChunk = -1;
+  state.liveSeekCount = 0; state.liveSkippedSec = 0; state.liveRestartCount = 0; state.liveLastSeekTime = 0;
   hideLiveBadge();
   if (state.transcodedBlobUrl) { URL.revokeObjectURL(state.transcodedBlobUrl); state.transcodedBlobUrl = null; }
   if (state.nativeBlobUrl) { URL.revokeObjectURL(state.nativeBlobUrl); state.nativeBlobUrl = null; }
@@ -556,6 +623,11 @@ async function handleFile(file) {
   if (els.thumbsPanel) els.thumbsPanel.style.display = "none";
   resetProgress();
   const needsTc = needsTranscode(file), canPlay = els.video.canPlayType(file.type);
+  state.currentNeedsTranscode = needsTc;
+  disposePreview();
+  state.preview = newPreviewState();
+  resetTimelineForFile();
+  if (els.liveTimeline) els.liveTimeline.style.display = "block";
   showStats({
     "Имя файла": file.name, Размер: formatBytes(file.size), "MIME-type": file.type || "unknown",
     Расширение: ext(file.name), "HTML5 поддержка": canPlay || "нет",
@@ -563,6 +635,7 @@ async function handleFile(file) {
   });
   els.placeholder.style.display = "none"; els.video.style.display = "block"; updatePlayerMode();
   if (els.livePrefRow) els.livePrefRow.style.display = "flex";
+  if (els.liveTimeline) els.liveTimeline.style.display = "block";
   if (!needsTc) {
     state.nativeBlobUrl = URL.createObjectURL(file);
     els.video.src = state.nativeBlobUrl;
@@ -622,12 +695,580 @@ function hideLiveBadge() { if (els.liveBadge) els.liveBadge.style.display = "non
 function updateLiveBadge(buffering) {
   if (!state.streaming) { hideLiveBadge(); return; }
   const n = Math.max(1, state.liveTotalSegs), i = Math.min(state.liveChunksDone, n);
+  const seekInfo = state.liveSeekTarget || state.liveSeekJump ||
+    (state.livePendingPlaybackSeek !== null && state.livePendingPlaybackSeek !== undefined ? { time: state.livePendingPlaybackSeek } : null);
   let text;
-  if (state.liveMuted) text = "🔇 Включить звук · " + i + "/" + n;
+  if (seekInfo) text = (state.liveSeekTarget || state.liveSeekJump ? "⏩ Перемотка · " : "⏳ Перемотка · ") + formatTime(seekInfo.time);
+  else if (state.liveMuted) text = "🔇 Включить звук · " + i + "/" + n;
   else if (buffering) text = "⏳ Буферизация… · " + i + "/" + n;
   else if (state.liveStarted) text = "▶ LIVE · чанк " + i + "/" + n;
   else text = "⏳ Подготовка · " + i + "/" + n;
   showLiveBadge(text, state.liveMuted);
+}
+
+/* ===== Таймлайн: чанки, перемотка и превью кадра (v20.0) ===== */
+let previewGenCounter = 0;
+
+function getTimelineDuration() {
+  if (state.videoDuration > 0.05) return state.videoDuration;
+  const d = els.video ? els.video.duration : 0;
+  return isFinite(d) && d > 0.05 ? d : 0;
+}
+
+function chunkIndexAtTime(t, plan) {
+  if (!plan || !plan.length) return 0;
+  for (let i = 0; i < plan.length; i++) {
+    const c = plan[i];
+    if (t < c.start + c.duration - 0.001) return i;
+  }
+  return plan.length - 1;
+}
+
+function chunkStateLabel(s) {
+  return s === "done" ? "готов" : s === "active" ? "в процессе" : s === "skipped" ? "пропущен" : "не обработан";
+}
+
+function renderTimelineChunks() {
+  if (!els.timelineChunks) return;
+  const dur = getTimelineDuration();
+  els.timelineChunks.innerHTML = "";
+  const plan = state.livePlan;
+  if (plan && plan.length && dur > 0.05) {
+    for (let i = 0; i < plan.length; i++) {
+      const c = plan[i];
+      const cell = document.createElement("div");
+      const st = (state.liveChunkStates && state.liveChunkStates[i]) || "pending";
+      cell.className = "timeline-chunk " + st;
+      cell.dataset.chunk = String(i);
+      cell.dataset.state = st;
+      cell.style.left = ((c.start / dur) * 100).toFixed(3) + "%";
+      cell.style.width = (Math.max(0.01, c.duration / dur) * 100).toFixed(3) + "%";
+      const range = formatTime(c.start) + "–" + formatTime(c.start + c.duration);
+      cell.title = "Чанк " + (i + 1) + "/" + plan.length + " · " + range + " · " + chunkStateLabel(st) +
+        " — клик: перейти (транскодирование начнётся с выбранного места)";
+      if ((c.duration / dur) >= 0.035) cell.textContent = String(i + 1);
+      els.timelineChunks.appendChild(cell);
+    }
+  } else if (dur > 0.05 && !state.currentNeedsTranscode) {
+    const cell = document.createElement("div");
+    cell.className = "timeline-chunk done";
+    cell.style.left = "0%";
+    cell.style.width = "100%";
+    cell.title = "Нативное воспроизведение — клик: перемотка";
+    els.timelineChunks.appendChild(cell);
+  }
+  if (els.timelineTrack && dur > 0.05) {
+    els.timelineTrack.setAttribute("aria-valuemax", String(Math.round(dur * 10) / 10));
+  }
+}
+
+function updateTimelinePlayhead() {
+  if (!els.timelinePlayhead) return;
+  const dur = getTimelineDuration();
+  const cur = els.video ? (els.video.currentTime || 0) : 0;
+  const pct = dur > 0.05 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
+  els.timelinePlayhead.style.left = pct.toFixed(2) + "%";
+  if (els.timelineTrack && dur > 0.05) els.timelineTrack.setAttribute("aria-valuenow", String(Math.round(cur * 10) / 10));
+}
+
+function resetTimelineForFile() {
+  state.livePlan = null; state.liveChunkStates = null; state.liveActiveChunk = -1;
+  hideTimelinePreview();
+  renderTimelineChunks();
+  updateTimelinePlayhead();
+}
+
+function timelineTimeFromClientX(clientX) {
+  const track = els.timelineTrack;
+  if (!track) return 0;
+  const rect = track.getBoundingClientRect();
+  const dur = getTimelineDuration();
+  if (!(rect.width > 0) || !(dur > 0.05)) return 0;
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  return ratio * dur;
+}
+
+function seekFromTimeline(t) {
+  const dur = getTimelineDuration();
+  if (!(dur > 0.05)) return;
+  t = Math.max(0, Math.min(dur - 0.05, Number(t) || 0));
+  if (els.previewTime) els.previewTime.textContent = formatTime(t);
+  try { els.video.currentTime = t; } catch (_) {}
+  updateTimelinePlayhead();
+}
+
+/* ===== Превью кадра на шкале (нативный скрытый video или отдельный FFmpeg-воркер) ===== */
+function newPreviewState() {
+  return {
+    gen: ++previewGenCounter,
+    kind: null, // 'native' | 'wasm'
+    nativeReady: false, nativeLoading: null, nativeSeeking: false, nativePending: null, nativeUrl: null,
+    wasmLoading: null, ffmpeg: null, srcPath: null, cache: new Map(), inflight: null, queued: null,
+    execCount: 0, timer: 0, hoverT: 0, hoverChunk: -1, lastError: "",
+  };
+}
+
+function disposePreview() {
+  const p = state.preview;
+  if (!p) return;
+  p.gen++;
+  if (p.timer) { clearTimeout(p.timer); p.timer = 0; }
+  try {
+    const v = els.previewVideo;
+    if (v) { v.onloadeddata = null; v.onerror = null; v.pause(); v.removeAttribute("src"); v.load(); }
+  } catch (_) {}
+  if (p.nativeUrl) { try { URL.revokeObjectURL(p.nativeUrl); } catch (_) {} }
+  if (p.ffmpeg) { try { p.ffmpeg.terminate(); } catch (_) {} }
+  try {
+    for (const entry of p.cache.values()) {
+      for (const f of entry.images) { try { URL.revokeObjectURL(f.url); } catch (_) {} }
+    }
+  } catch (_) {}
+  try { p.cache.clear(); } catch (_) {}
+  state.preview = null;
+  if (els.previewCanvas) {
+    const ctx = els.previewCanvas.getContext("2d");
+    if (ctx) ctx.clearRect(0, 0, PREVIEW_FRAME_W, PREVIEW_FRAME_H);
+  }
+  if (els.previewPlaceholder) els.previewPlaceholder.style.display = "flex";
+}
+
+function hideTimelinePreview() {
+  if (els.timelinePreview) { els.timelinePreview.style.display = "none"; els.timelinePreview.setAttribute("aria-hidden", "true"); }
+  if (els.timelineHoverLine) els.timelineHoverLine.style.display = "none";
+  const p = state.preview;
+  if (p) { p.hoverChunk = -1; if (p.timer) { clearTimeout(p.timer); p.timer = 0; } }
+}
+
+function drawPreviewCanvas(source) {
+  const c = els.previewCanvas;
+  if (!c) return;
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, PREVIEW_FRAME_W, PREVIEW_FRAME_H);
+  if (!source) return;
+  const sw = source.videoWidth || source.naturalWidth || source.width || 0;
+  const sh = source.videoHeight || source.naturalHeight || source.height || 0;
+  if (!(sw > 0) || !(sh > 0)) return;
+  const scale = Math.min(PREVIEW_FRAME_W / sw, PREVIEW_FRAME_H / sh);
+  const dw = Math.max(1, Math.round(sw * scale)), dh = Math.max(1, Math.round(sh * scale));
+  const dx = Math.round((PREVIEW_FRAME_W - dw) / 2), dy = Math.round((PREVIEW_FRAME_H - dh) / 2);
+  try { ctx.drawImage(source, dx, dy, dw, dh); } catch (_) {}
+}
+
+function setPreviewPlaceholder(text) {
+  drawPreviewCanvas(null);
+  if (els.previewPlaceholder) {
+    els.previewPlaceholder.style.display = "flex";
+    els.previewPlaceholder.textContent = text;
+  }
+}
+
+function showPreviewFrameForTime(chunkIdx, t) {
+  const p = state.preview;
+  if (!p) return;
+  const entry = p.cache.get(chunkIdx);
+  if (!entry || !entry.images.length) return;
+  const n = entry.images.length;
+  const chunk = entry.chunk;
+  let idx = Math.floor(((t - chunk.start) / Math.max(0.01, chunk.duration)) * n);
+  idx = Math.max(0, Math.min(n - 1, idx));
+  drawPreviewCanvas(entry.images[idx].el);
+  if (els.previewPlaceholder) els.previewPlaceholder.style.display = "none";
+}
+
+function updateTimelineHoverVisual(t, px, width) {
+  if (els.timelineHoverLine) {
+    els.timelineHoverLine.style.display = "block";
+    els.timelineHoverLine.style.left = Math.max(0, Math.min(width, px)).toFixed(1) + "px";
+  }
+  if (!els.timelinePreview) return;
+  els.timelinePreview.style.display = "block";
+  const pw = 168;
+  const left = Math.max(pw / 2, Math.min(width - pw / 2, px));
+  els.timelinePreview.style.left = left.toFixed(1) + "px";
+  els.timelinePreview.style.transform = "translateX(-50%)";
+  if (els.previewTime) els.previewTime.textContent = formatTime(t);
+  if (els.previewMeta) {
+    const plan = state.livePlan;
+    if (plan && plan.length) {
+      const idx = chunkIndexAtTime(t, plan);
+      const st = (state.liveChunkStates && state.liveChunkStates[idx]) || "pending";
+      els.previewMeta.textContent = "Чанк " + (idx + 1) + "/" + plan.length + " · " + chunkStateLabel(st);
+    } else {
+      els.previewMeta.textContent = state.currentNeedsTranscode ? "Подготовка транскода…" : "Нативное видео";
+    }
+  }
+  els.timelinePreview.setAttribute("aria-hidden", "false");
+}
+
+function onTimelineHover(e) {
+  const dur = getTimelineDuration();
+  if (!(dur > 0.05) || !els.timelineTrack) return;
+  const rect = els.timelineTrack.getBoundingClientRect();
+  if (!(rect.width > 0)) return;
+  const px = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+  const t = Math.max(0, Math.min(dur - 0.001, (px / rect.width) * dur));
+  updateTimelineHoverVisual(t, px, rect.width);
+  const p = state.preview;
+  if (!p) return;
+  p.hoverT = t;
+  const plan = state.livePlan;
+  const chunkIdx = plan && plan.length ? chunkIndexAtTime(t, plan) : 0;
+  p.hoverChunk = chunkIdx;
+  const entry = p.cache.get(chunkIdx);
+  if (entry && entry.images && entry.images.length) {
+    if (p.timer) { clearTimeout(p.timer); p.timer = 0; }
+    showPreviewFrameForTime(chunkIdx, t);
+    return;
+  }
+  setPreviewPlaceholder("⏳ Загрузка кадра…");
+  if (p.timer) clearTimeout(p.timer);
+  const gen = p.gen;
+  p.timer = setTimeout(() => {
+    p.timer = 0;
+    const cur = state.preview;
+    if (!cur || cur.gen !== gen) return;
+    if (cur.hoverChunk !== chunkIdx) return;
+    requestPreviewForChunk(chunkIdx, cur.hoverT, gen);
+  }, PREVIEW_DEBOUNCE_MS);
+}
+
+function loadPreviewImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("decode preview"));
+    img.src = url;
+  });
+}
+
+async function ensureNativePreview(p) {
+  if (p.nativeReady) return;
+  if (!p.nativeLoading) {
+    p.nativeLoading = (async () => {
+      const v = els.previewVideo;
+      if (!v) throw new Error("нет элемента preview-video");
+      const url = URL.createObjectURL(state.currentFile);
+      p.nativeUrl = url;
+      v.muted = true; v.playsInline = true; v.preload = "auto";
+      await new Promise((resolve, reject) => {
+        let done = false;
+        const cleanup = () => { clearTimeout(to); v.removeEventListener("loadeddata", ok); v.removeEventListener("error", bad); };
+        const ok = () => { if (done) return; done = true; cleanup(); resolve(); };
+        const bad = () => { if (done) return; done = true; cleanup(); reject(new Error("видео не открывается в браузере")); };
+        const to = setTimeout(() => { if (done) return; done = true; cleanup(); reject(new Error("таймаут загрузки")); }, 6000);
+        v.addEventListener("loadeddata", ok);
+        v.addEventListener("error", bad);
+        v.src = url;
+        v.load();
+        if (v.readyState >= 2) ok();
+      });
+      if (state.preview !== p) throw new Error("файл заменён");
+      p.nativeReady = true;
+    })().catch((e) => { if (state.preview === p) p.nativeLoading = null; throw e; });
+  }
+  await p.nativeLoading;
+}
+
+function requestNativePreviewFrame(t, p) {
+  if (!p || state.preview !== p || !p.nativeReady) return;
+  const v = els.previewVideo;
+  if (!v) return;
+  const dur = isFinite(v.duration) && v.duration > 0.05 ? v.duration : getTimelineDuration();
+  const target = Math.max(0, Math.min(t, Math.max(0, dur - 0.05)));
+  if (p.nativeSeeking) { p.nativePending = target; return; }
+  const showNow = () => {
+    if (v.readyState >= 2) {
+      drawPreviewCanvas(v);
+      if (els.previewPlaceholder) els.previewPlaceholder.style.display = "none";
+    }
+  };
+  if (Math.abs((v.currentTime || 0) - target) < 0.001 && v.readyState >= 2) {
+    showNow();
+    return;
+  }
+  p.nativeSeeking = true;
+  let finished = false;
+  let safety = 0;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(safety);
+    v.removeEventListener("seeked", finish);
+    v.removeEventListener("error", finish);
+    p.nativeSeeking = false;
+    if (state.preview !== p) return;
+    showNow();
+    const next = p.nativePending; p.nativePending = null;
+    if (next !== null && next !== undefined) requestNativePreviewFrame(next, p);
+  };
+  v.addEventListener("seeked", finish);
+  v.addEventListener("error", finish);
+  safety = setTimeout(finish, 900);
+  try { v.currentTime = target; } catch (_) { finish(); }
+}
+
+async function ensureWasmPreviewEngine(p) {
+  if (p.ffmpeg) return;
+  if (!p.wasmLoading) {
+    p.wasmLoading = (async () => {
+      if (typeof FFmpegWASM === "undefined") throw new Error("FFmpegWASM недоступен");
+      const ff = new FFmpegWASM.FFmpeg();
+      await ff.load(state.ffmpegOpts);
+      if (state.preview !== p) { try { ff.terminate(); } catch (_) {} throw new Error("файл заменён"); }
+      try { await ff.createDir("/src"); } catch (_) {}
+      const mountName = "input" + ext(state.currentFileName || ".mp4");
+      try {
+        await ff.mount("WORKERFS", { blobs: [{ name: mountName, data: state.currentFile }] }, "/src");
+      } catch (e) {
+        try { ff.terminate(); } catch (_) {}
+        throw new Error("WORKERFS mount: " + (e && e.message || e));
+      }
+      p.ffmpeg = ff;
+      p.srcPath = "/src/" + mountName;
+      appendLog("[Preview] отдельный FFmpeg-воркер для превью готов (WORKERFS: файл не копируется в память)");
+    })().catch((e) => { if (state.preview === p) p.wasmLoading = null; throw e; });
+  }
+  await p.wasmLoading;
+}
+
+async function requestPreviewForChunk(chunkIdx, t, gen) {
+  const p = state.preview;
+  if (!p || p.gen !== gen) return;
+  if (p.cache.has(chunkIdx)) { showPreviewFrameForTime(chunkIdx, t); return; }
+  if (p.inflight !== null) { p.queued = { chunkIdx, t, gen }; return; }
+  if (!p.kind) {
+    if (!state.currentNeedsTranscode) {
+      p.kind = "native";
+      try { await ensureNativePreview(p); }
+      catch (e) {
+        if (state.preview !== p) return;
+        appendLog("[Preview] нативное превью недоступно (" + (e && e.message || e) + ") → FFmpeg WASM");
+        p.kind = "wasm";
+      }
+    } else {
+      p.kind = "wasm";
+    }
+    if (state.preview !== p || p.gen !== gen) return;
+  }
+  if (p.kind === "native") { requestNativePreviewFrame(t, p); return; }
+  p.inflight = chunkIdx;
+  try {
+    const plan = state.livePlan;
+    if (!plan || !plan[chunkIdx]) throw new Error("план чанков ещё не готов");
+    const chunk = plan[chunkIdx];
+    const n = Math.max(1, Math.min(PREVIEW_MAX_FRAMES, Math.ceil(chunk.duration * 2)));
+    const fps = n / Math.max(0.05, chunk.duration);
+    const wall0 = performance.now();
+    await ensureWasmPreviewEngine(p);
+    if (state.preview !== p || p.gen !== gen) return;
+    const args = [
+      "-ss", chunk.start.toFixed(3),
+      "-t", Math.max(0.08, chunk.duration).toFixed(3),
+      "-i", p.srcPath,
+      "-vf", "fps=" + fps.toFixed(4) + ",scale=" + PREVIEW_FRAME_W + ":-2",
+      "-frames:v", String(n), "-q:v", "7", "-y", "pv_%02d.jpg",
+    ];
+    p.execCount++;
+    await p.ffmpeg.exec(args);
+    if (state.preview !== p || p.gen !== gen) return;
+    let names = [];
+    try {
+      const entries = await p.ffmpeg.listDir("/");
+      names = entries.filter((e) => !e.isDir && /^pv_\d+\.jpg$/.test(e.name)).map((e) => e.name).sort();
+    } catch (_) {}
+    const images = [];
+    for (const name of names) {
+      try {
+        const data = await p.ffmpeg.readFile(name);
+        const blob = new Blob([data], { type: "image/jpeg" });
+        const url = URL.createObjectURL(blob);
+        const img = await loadPreviewImage(url);
+        images.push({ el: img, url });
+      } catch (_) {}
+      try { await p.ffmpeg.deleteFile(name); } catch (_) {}
+    }
+    if (!images.length) throw new Error("FFmpeg не вернул кадры превью");
+    p.cache.set(chunkIdx, { chunk, images });
+    const ms = Math.round(performance.now() - wall0);
+    appendLog("[Preview] чанк " + (chunkIdx + 1) + "/" + plan.length + " (" + formatTime(chunk.start) + "–" +
+      formatTime(chunk.start + chunk.duration) + "): " + images.length + " кадр(ов) за " + ms + "мс · отдельный FFmpeg-воркер (WORKERFS)");
+    if (p.hoverChunk === chunkIdx) showPreviewFrameForTime(chunkIdx, p.hoverT);
+  } catch (e) {
+    if (state.preview === p && p.gen === gen) {
+      p.lastError = String(e && e.message || e);
+      appendLog("[Preview] ❌ " + p.lastError);
+      if (p.hoverChunk === chunkIdx) setPreviewPlaceholder("Превью недоступно");
+    }
+  } finally {
+    if (state.preview === p && p.gen === gen) {
+      p.inflight = null;
+      const q = p.queued; p.queued = null;
+      if (q && q.gen === gen && p.hoverChunk === q.chunkIdx) {
+        requestPreviewForChunk(q.chunkIdx, q.t, gen);
+      }
+    }
+  }
+}
+
+/* ===== LIVE-перемотка по чанкам ===== */
+function sbBufferedRanges(sb) {
+  const out = [];
+  try {
+    if (!sb) return out;
+    const b = sb.buffered;
+    for (let i = 0; i < b.length; i++) out.push([b.start(i), b.end(i)]);
+  } catch (_) {}
+  return out;
+}
+
+function isTimeBuffered(t, sb) {
+  const ranges = sbBufferedRanges(sb || state.liveSb);
+  for (const [a, z] of ranges) {
+    if (t >= a - 0.05 && t <= z - 0.12) return true;
+  }
+  return false;
+}
+
+function isChunkBuffered(chunk, sb) {
+  const ranges = sbBufferedRanges(sb || state.liveSb);
+  const a = chunk.start, z = chunk.start + chunk.duration;
+  for (const [ra, rz] of ranges) {
+    if (ra <= a + 0.12 && rz >= z - 0.12) return true;
+  }
+  return false;
+}
+
+function makeLiveItem(chunkIndex, start, duration, isFinal, part, fullName, noDuration) {
+  const name = fullName ? ("seg_" + chunkIndex + ".mp4") : ("seg_" + chunkIndex + "_p" + (part || 1) + ".mp4");
+  return { chunkIndex, start, duration, isFinal, segName: name, noDuration: !!noDuration };
+}
+
+function buildLiveQueue(plan, fromIdx, fromTime, hasDur, sb) {
+  const items = [];
+  if (!hasDur) { items.push(makeLiveItem(0, 0, 0, true, 1, true, true)); return items; }
+  const chunk = plan[fromIdx];
+  const chunkEnd = chunk.start + chunk.duration;
+  if (fromTime > chunk.start + 0.05) {
+    let cur = fromTime;
+    let part = 1;
+    const remain = chunkEnd - cur;
+    if (remain > 0.01) {
+      const firstDur = Math.min(FIRST_SEG_DURATION, remain);
+      // остаток меньше 50 мс не гоним отдельным запуском FFmpeg — доклеиваем к первому сегменту
+      if (remain - firstDur <= 0.05) {
+        items.push(makeLiveItem(fromIdx, cur, remain, true, part++, false, false));
+      } else {
+        items.push(makeLiveItem(fromIdx, cur, firstDur, false, part++, false, false));
+        cur += firstDur;
+        items.push(makeLiveItem(fromIdx, cur, chunkEnd - cur, true, part++, false, false));
+      }
+    }
+  } else {
+    items.push(makeLiveItem(fromIdx, chunk.start, chunk.duration, true, 1, true, false));
+  }
+  for (let i = fromIdx + 1; i < plan.length; i++) {
+    if (sb && isChunkBuffered(plan[i], sb)) {
+      if (state.liveChunkStates) state.liveChunkStates[i] = "done";
+      continue;
+    }
+    items.push(makeLiveItem(i, plan[i].start, plan[i].duration, true, 1, true, false));
+  }
+  return items;
+}
+
+function liveProgrammaticSeek(t) {
+  state.liveProgrammaticSeek = t;
+  try { els.video.currentTime = t; } catch (_) {}
+  setTimeout(() => { if (state.liveProgrammaticSeek === t) state.liveProgrammaticSeek = null; }, 900);
+}
+
+function restartMainFfmpegForSeek() {
+  if (state.liveRestartPromise) return state.liveRestartPromise;
+  const run = (async () => {
+    state.liveRestartCount = (state.liveRestartCount || 0) + 1;
+    appendLog("[Seek] ⏹ Прерываем текущий чанк — перезапуск FFmpeg для перемотки...");
+    try { state.ffmpeg.terminate(); } catch (_) {}
+    state.ffmpegReady = false; state.fsInputName = null;
+    enableButtons(false);
+    await state.ffmpeg.load(state.ffmpegOpts);
+    state.ffmpegReady = true; state.fsInputName = null;
+    showEngineInfo();
+    if (state.processing) enableButtons(true);
+    appendLog("[Seek] ♻️ FFmpeg перезапущен (вход будет записан в FS заново)");
+  })();
+  state.liveRestartPromise = run.catch((e) => {
+    appendLog("[Seek] ❌ Не удалось перезапустить FFmpeg: " + (e && e.message || e));
+    throw e;
+  }).finally(() => { state.liveRestartPromise = null; });
+  return state.liveRestartPromise;
+}
+
+function handleLiveSeekRequest(t) {
+  if (!state.streaming) return;
+  const dur = getTimelineDuration();
+  if (!(dur > 0.05)) return;
+  t = Math.max(0, Math.min(dur - 0.05, t));
+  const plan = state.livePlan;
+  if (!plan || !plan.length) return;
+  if (isTimeBuffered(t, state.liveSb)) {
+    appendLog("[Seek] ▶ Цель " + t.toFixed(2) + "с уже в буфере — обычная перемотка (транскод не прерывается)");
+    return;
+  }
+  const idx = chunkIndexAtTime(t, plan);
+  const cur = state.liveCurrentItem;
+  if (cur && t >= cur.start - 0.02 && t < cur.start + cur.duration - 0.05) {
+    state.livePendingPlaybackSeek = t;
+    appendLog("[Seek] ⏳ Цель " + t.toFixed(2) + "с внутри текущего чанка #" + (cur.chunkIndex + 1) + " — дожидаемся его завершения без перезапуска");
+    updateLiveBadge();
+    return;
+  }
+  const same = state.liveSeekTarget && Math.abs(state.liveSeekTarget.time - t) < 0.02 && state.liveSeekTarget.chunkIndex === idx;
+  if (same) return;
+  const prev = state.liveSeekTarget;
+  state.liveSeekTarget = { time: t, chunkIndex: idx, wall: Date.now() };
+  if (prev) {
+    appendLog("[Seek] ⏩ Цель перемотки обновлена: " + prev.time.toFixed(2) + "с → " + t.toFixed(2) + "с");
+  } else {
+    appendLog("[Seek] ⏩ Перемотка на " + t.toFixed(2) + "с (чанк " + (idx + 1) + "/" + plan.length + ") — пропускаем предыдущие чанки");
+  }
+  updateLiveBadge();
+  setStatus("transcoding", "⏩ Перемотка на " + formatTime(t) + " · чанк " + (idx + 1) + "/" + plan.length);
+  if (els.progressDetail) els.progressDetail.textContent = "⏩ Перемотка на " + formatTime(t) + " — транскодирование начнётся с этого места";
+  if (state.liveExecActive && !state.liveRestartPromise) {
+    restartMainFfmpegForSeek().catch(() => {});
+  }
+}
+
+function applyLiveSeekJump(target, plan, duration, hasDur, sb) {
+  const t = Math.max(0, Math.min(Math.max(0.05, duration - 0.05), target.time));
+  const idx = chunkIndexAtTime(t, plan);
+  const states = state.liveChunkStates || (state.liveChunkStates = plan.map(() => "pending"));
+  let skippedChunks = 0, skippedSec = 0;
+  for (let i = 0; i < idx; i++) {
+    if (states[i] === "done" || states[i] === "skipped") continue;
+    states[i] = "skipped"; skippedChunks++; skippedSec += plan[i].duration;
+  }
+  for (let i = idx; i < plan.length; i++) {
+    if (states[i] === "done" && isChunkBuffered(plan[i], sb)) continue;
+    states[i] = "pending";
+  }
+  state.liveActiveChunk = -1;
+  state.liveCurrentItem = null;
+  state.liveSeekJump = { time: t, chunkIndex: idx };
+  state.livePendingPlaybackSeek = t;
+  state.liveSeekCount = (state.liveSeekCount || 0) + 1;
+  state.liveLastSeekTime = t;
+  state.liveSkippedSec = (state.liveSkippedSec || 0) + skippedSec;
+  state.liveRateBaseTime = t;
+  state.liveRateBaseWall = Date.now();
+  const queue = buildLiveQueue(plan, idx, t, hasDur, sb);
+  appendLog("[Seek] ✅ Старт транскодирования с " + t.toFixed(2) + "с (чанк " + (idx + 1) + "/" + plan.length + ")" +
+    (skippedChunks ? "; пропущено чанков: " + skippedChunks + " (≈" + skippedSec.toFixed(1) + "с), экономим время" : "") +
+    "; сегментов в очереди: " + queue.length);
+  renderTimelineChunks();
+  updateLiveBadge();
+  return queue;
 }
 
 async function startLivePlayback() {
@@ -682,33 +1323,53 @@ function sbRemoveRange(sb, start, end) {
 }
 
 async function evictOldBuffer(sb, keepBehind) {
-  if (!sb || sb.updating) return false;
+  if (!sb) return false;
   try {
-    const b = sb.buffered;
-    if (!b.length) return false;
-    const start = b.start(0);
+    await sbWaitUpdate(sb);
     const ct = els.video.currentTime || 0;
     const cutoff = ct - (keepBehind === undefined ? BUFFER_KEEP_BEHIND : keepBehind);
-    if (cutoff - start > 2) {
-      const end = Math.min(cutoff, b.end(0));
-      if (end - start > 1) {
-        const ok = await sbRemoveRange(sb, start, end);
+    let removedAny = false;
+    const ranges = sbBufferedRanges(sb);
+    for (const [a, z] of ranges) {
+      let end = 0;
+      if (z <= cutoff - 0.5) end = z;
+      else if (cutoff - a > 2) end = Math.min(cutoff, z);
+      if (end - a > 1) {
+        const ok = await sbRemoveRange(sb, a, end);
         if (ok) {
-          console.log("[SP] evicted " + start.toFixed(1) + "–" + end.toFixed(1) + "s");
-          appendLog("[SP] буфер очищен: " + start.toFixed(1) + "–" + end.toFixed(1) + "s");
+          removedAny = true;
+          console.log("[SP] evicted " + a.toFixed(1) + "–" + end.toFixed(1) + "s");
+          appendLog("[SP] буфер очищен: " + a.toFixed(1) + "–" + end.toFixed(1) + "s");
         }
-        return ok;
       }
     }
+    return removedAny;
   } catch (e) { console.warn("[SP] evict warn:", e); }
   return false;
 }
 
-async function appendChunkToMse(sb, segBuf, start, fileId) {
+async function appendChunkToMse(sb, segBuf, start, fileId, endTime) {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (state.streamCancelled) throw new Error("Остановлено");
     if (fileId !== undefined && fileId !== state.fileId) throw new Error("Файл заменён");
     await sbWaitUpdate(sb);
+    // После перемотки возможны пересечения с уже буферизованными диапазонами
+    // (например, часть чанка уже была добавлена ранее) — удаляем пересечение.
+    if (endTime !== undefined && endTime > start) {
+      const ranges = sbBufferedRanges(sb);
+      for (const [a, z] of ranges) {
+        if (z > start + 0.03 && a < endTime - 0.03) {
+          const rs = Math.max(start, a), re = Math.min(endTime, z);
+          if (re - rs > 0.03) {
+            appendLog("[SP] убираем пересечение буфера " + rs.toFixed(2) + "–" + re.toFixed(2) + "с перед append");
+            // правую границу не раздуваем: новый сегмент заканчивается ровно на re,
+            // иначе между новым и старым диапазонами останется щель
+            await sbRemoveRange(sb, rs > start + 0.001 ? rs - 0.005 : rs, re);
+            await sbWaitUpdate(sb);
+          }
+        }
+      }
+    }
     try { sb.timestampOffset = start; }
     catch (toErr) { console.warn("[SP] timestampOffset warn:", toErr); }
     try {
@@ -766,7 +1427,7 @@ function buildChunkPlan(duration) {
   return plan;
 }
 
-/* ===== Streaming Pipeline v19: LIVE (воспроизведение во время транскодирования) ===== */
+/* ===== Streaming Pipeline v20: LIVE + перемотка по чанкам (воспроизведение во время транскодирования) ===== */
 async function tryFfmpegFallback(file) {
   console.log("=== tryFfmpegFallback START ==="); appendLog("=== tryFfmpegFallback START ===");
   if (state.processing) { diag("⚠️ Обработка уже выполняется"); console.log("⚠️ Обработка уже выполняется"); return; }
@@ -825,6 +1486,10 @@ async function streamingPipeline(inputName, fileId) {
   state.liveStarted = false; state.liveMuted = false;
   state.liveChunksDone = 0; state.livePlayAttempts = 0;
   state.livePlaybackWall = 0; state.streamingEndWall = 0; state.liveTimeAtEnd = 0; state.liveBadgeShown = false;
+  state.liveSeekTarget = null; state.liveSeekJump = null; state.livePendingPlaybackSeek = null;
+  state.liveProgrammaticSeek = null; state.liveCurrentItem = null; state.liveExecActive = false;
+  state.liveSeekCount = 0; state.liveSkippedSec = 0; state.liveRestartCount = 0; state.liveLastSeekTime = 0;
+  state.liveActiveChunk = -1; state.liveSb = null;
 
   try {
     console.log("[SP] checking MediaSource..."); appendLog("[SP] checking MediaSource...");
@@ -864,81 +1529,175 @@ async function streamingPipeline(inputName, fileId) {
     console.log("[SP] addSourceBuffer: " + mimeCodec); appendLog("[SP] addSourceBuffer: " + mimeCodec);
     sb = ms.addSourceBuffer(mimeCodec);
     sb.mode = "segments";
+    state.liveSb = sb;
     console.log("[SP] addSourceBuffer OK, mode=segments"); appendLog("[SP] addSourceBuffer OK, mode=segments");
 
     const duration = meta.duration > 0 ? meta.duration : 0;
     const hasDur = duration > 0.05;
     const plan = hasDur ? buildChunkPlan(duration) : [{ index: 0, start: 0, duration: 0, full: true }];
+    state.livePlan = plan;
+    state.liveChunkStates = plan.map(() => "pending");
     state.liveTotalSegs = plan.length;
     state.liveStartWall = Date.now();
+    state.liveRateBaseTime = 0; state.liveRateBaseWall = state.liveStartWall;
     if (hasDur) { try { ms.duration = duration; } catch (_) {} }
+    renderTimelineChunks();
+    updateTimelinePlayhead();
     showLiveBadge("⏳ Подготовка · 0/" + plan.length, false);
     console.log("[SP] IN=" + inputName + ", duration=" + duration.toFixed(2) + "s, chunks=" + plan.length + " (first=" + FIRST_SEG_DURATION + "s, then=" + SEG_DURATION + "s)");
     appendLog("[SP] duration=" + duration.toFixed(1) + "s, чанков=" + plan.length + " (первый " + FIRST_SEG_DURATION + "с, далее по " + SEG_DURATION + "с)");
 
     const signal = state.opController ? state.opController.signal : undefined;
-    for (let i = 0; i < plan.length; i++) {
+    let queue = buildLiveQueue(plan, 0, 0, hasDur, sb);
+    while (true) {
       if (state.streamCancelled) throw new Error("Остановлено");
       if (fileId !== undefined && fileId !== state.fileId) throw new Error("Файл заменён");
-      const chunk = plan[i];
-      const segName = "seg_" + i + ".mp4";
+
+      // 1) Отложенная перемотка: дожидаемся перезапуска FFmpeg (если был) и применяем последнюю цель
+      if (state.liveSeekTarget) {
+        if (state.liveRestartPromise) { try { await state.liveRestartPromise; } catch (e) { throw e; } }
+        if (state.streamCancelled) throw new Error("Остановлено");
+        if (fileId !== undefined && fileId !== state.fileId) throw new Error("Файл заменён");
+        const tgt = state.liveSeekTarget;
+        state.liveSeekTarget = null;
+        queue = applyLiveSeekJump(tgt, plan, duration, hasDur, sb);
+      }
+      if (!queue.length) break;
+
+      const item = queue.shift();
+      const chunkIndex = item.chunkIndex;
+      const segName = item.segName;
+      state.liveCurrentItem = item;
+      state.liveActiveChunk = chunkIndex;
+      if (state.liveChunkStates) state.liveChunkStates[chunkIndex] = "active";
+
+      // Вход мог исчезнуть из FS после перезапуска FFmpeg (перемотка) — записываем заново
+      inputName = await ensureInputInFs(state.currentFile);
+      if (state.streamCancelled) throw new Error("Остановлено");
+      if (fileId !== undefined && fileId !== state.fileId) throw new Error("Файл заменён");
+      if (state.liveSeekTarget) {
+        // Пока писали вход, пришла новая цель перемотки
+        state.liveCurrentItem = null; state.liveActiveChunk = -1;
+        if (state.liveChunkStates) state.liveChunkStates[chunkIndex] = "pending";
+        continue;
+      }
+      renderTimelineChunks();
+
       const wall0 = Date.now();
-      const rate0 = chunk.start > 0.3 ? chunk.start / Math.max(0.05, (wall0 - state.liveStartWall) / 1000) : 0;
-      const pct0 = hasDur ? Math.min(99, Math.round((chunk.start / duration) * 100)) : 0;
-      const chunkRange = formatTime(chunk.start) + "–" + formatTime(chunk.full ? (chunk.start + 1) : (chunk.start + chunk.duration));
+      const elapsed0 = Math.max(0.05, (wall0 - (state.liveRateBaseWall || state.liveStartWall)) / 1000);
+      const fromBase = item.start - (state.liveRateBaseTime || 0);
+      const rate0 = fromBase > 0.3 ? fromBase / elapsed0 : 0;
+      const pct0 = hasDur ? Math.min(99, Math.round((item.start / duration) * 100)) : 0;
+      const isJumping = !!state.liveSeekJump;
+      const chunkRange = formatTime(item.start) + "–" + formatTime(item.start + Math.max(0.05, item.duration));
+      const itemLabel = (item.isFinal ? "Чанк " : "Чанк (часть) ") + (chunkIndex + 1) + "/" + plan.length;
       updateProgress(pct0,
-        "Чанк " + (i + 1) + "/" + plan.length + " · " + chunkRange + (state.liveStarted ? " · ▶ воспроизведение идёт" : ""),
+        itemLabel + " · " + chunkRange +
+          (state.liveStarted ? " · ▶ воспроизведение идёт" : "") +
+          (isJumping ? " · ⏩ перемотка" : ""),
         rate0 > 0 ? "Скорость транскода: " + rate0.toFixed(2) + "x realtime" : "");
       setStatus("transcoding", state.liveStarted
-        ? "▶ Воспроизведение · транскодирование " + (i + 1) + "/" + plan.length
-        : "🔄 Стриминг чанк " + (i + 1) + "/" + plan.length + "...");
+        ? "▶ Воспроизведение · транскодирование " + (chunkIndex + 1) + "/" + plan.length + (isJumping ? " · ⏩ перемотка" : "")
+        : "🔄 Стриминг чанк " + (chunkIndex + 1) + "/" + plan.length + "...");
       updateLiveBadge();
-      console.log("[SP] === Чанк " + (i + 1) + "/" + plan.length + " T=" + chunk.start + " D=" + chunk.duration + " ===");
-      appendLog("[SP] === Чанк " + (i + 1) + "/" + plan.length + " T=" + chunk.start + "s ===");
+      console.log("[SP] === Чанк " + (chunkIndex + 1) + "/" + plan.length + " T=" + item.start + " D=" + item.duration + " seg=" + segName + " ===");
+      appendLog("[SP] === Чанк " + (chunkIndex + 1) + "/" + plan.length + " T=" + item.start + "s" + (isJumping ? " (перемотка)" : "") + " ===");
 
       const chunkArgs = [
-        "-y", "-ss", String(chunk.start), "-i", inputName,
+        "-y", "-ss", String(item.start), "-i", inputName,
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
         ...(meta.hasAudio ? ["-c:a", "aac", "-b:a", "128k"] : ["-an"]),
         "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-        ...(chunk.full ? [] : ["-t", String(Math.max(0.05, chunk.duration).toFixed(3))]),
+        ...(item.noDuration ? [] : ["-t", String(Math.max(0.05, item.duration).toFixed(3))]),
         "-f", "mp4", segName,
       ];
+      let execErr = null;
+      state.liveExecActive = true;
       try {
         await state.ffmpeg.exec(chunkArgs, -1, signal ? { signal } : undefined);
-      } catch (execErr) {
-        if (state.streamCancelled || (execErr && execErr.name === "AbortError")) throw new Error("Остановлено");
-        console.error("[SP] exec FAILED:", execErr); appendLog("[SP] ❌ exec FAILED: " + execErr.message);
-        if (i === 0) throw new Error("First chunk failed: " + execErr.message);
-        console.log("[SP] skipping failed chunk"); appendLog("[SP] skipping failed chunk"); continue;
+      } catch (execErrCaught) {
+        execErr = execErrCaught;
+      }
+      state.liveExecActive = false;
+
+      if (state.liveSeekTarget) {
+        // Текущий чанк прерван или отброшен ради перемотки
+        if (state.liveRestartPromise) { try { await state.liveRestartPromise; } catch (e) { throw e; } }
+        if (execErr) appendLog("[Seek] ⏹ Текущий чанк не дописан (перемотка)");
+        state.liveCurrentItem = null; state.liveActiveChunk = -1;
+        continue;
+      }
+      if (execErr) {
+        const abortedErr = state.streamCancelled || (execErr && (execErr.name === "AbortError" || /aborted|terminate/i.test(execErr.message || "")));
+        console.error("[SP] exec FAILED:", execErr); appendLog("[SP] ❌ exec FAILED: " + (execErr && execErr.message));
+        if (state.liveChunkStates) state.liveChunkStates[chunkIndex] = "pending";
+        state.liveCurrentItem = null; state.liveActiveChunk = -1;
+        if (abortedErr) throw new Error("Остановлено");
+        if (chunkIndex === 0 && !state.liveStarted) throw new Error("First chunk failed: " + (execErr && execErr.message));
+        console.log("[SP] skipping failed chunk"); appendLog("[SP] skipping failed chunk");
+        renderTimelineChunks();
+        continue;
       }
 
       let segData;
       try { segData = await state.ffmpeg.readFile(segName, "binary", signal ? { signal } : undefined); }
       catch (readErr) {
         if (state.streamCancelled) throw new Error("Остановлено");
+        if (state.liveSeekTarget) {
+          state.liveCurrentItem = null; state.liveActiveChunk = -1;
+          if (state.liveRestartPromise) { try { await state.liveRestartPromise; } catch (e) { throw e; } }
+          continue;
+        }
         console.error("[SP] readFile FAILED:", readErr); appendLog("[SP] ❌ readFile FAILED");
         throw readErr;
+      }
+      if (state.liveSeekTarget) {
+        // Пока читали файл, пришла новая цель — результат отбрасываем
+        try { await state.ffmpeg.deleteFile(segName); } catch (_) {}
+        if (state.liveRestartPromise) { try { await state.liveRestartPromise; } catch (e) { throw e; } }
+        state.liveCurrentItem = null; state.liveActiveChunk = -1;
+        appendLog("[Seek] результат чанка отброшен — применяем перемотку");
+        continue;
       }
       const segBuf = segData.buffer ? segData.buffer.slice(segData.byteOffset, segData.byteOffset + segData.byteLength) : segData;
       try { await state.ffmpeg.deleteFile(segName, signal ? { signal } : undefined); } catch (_) {}
 
-      appendLog("[SP] appending FULL chunk (" + formatBytes(segBuf.byteLength) + ", init+media), offset=" + chunk.start + "s");
-      await appendChunkToMse(sb, segBuf, chunk.start, fileId);
-      state.liveChunksDone = i + 1;
+      appendLog("[SP] appending " + (item.isFinal ? "FULL chunk" : "part") + " (" + formatBytes(segBuf.byteLength) + "), offset=" + item.start + "s");
+      await appendChunkToMse(sb, segBuf, item.start, fileId, item.start + Math.max(0.05, item.duration));
+      if (state.liveChunkStates && (item.isFinal || item.noDuration)) state.liveChunkStates[chunkIndex] = "done";
+      state.liveCurrentItem = null;
+      if (item.isFinal || item.noDuration) state.liveActiveChunk = -1;
 
-      // Длинные видео: освобождаем данные позади позиции воспроизведения
+      // Цель перемотки, попавшая в только что добавленный сегмент: выполняем программный seek
+      const pendingSeek = state.livePendingPlaybackSeek;
+      if (pendingSeek !== null && pendingSeek !== undefined &&
+          item.start - 0.03 <= pendingSeek && pendingSeek <= item.start + item.duration + 0.05) {
+        state.livePendingPlaybackSeek = null;
+        state.liveSeekJump = null;
+        liveProgrammaticSeek(pendingSeek);
+      } else if (state.liveSeekJump &&
+          item.start - 0.03 <= state.liveSeekJump.time && state.liveSeekJump.time <= item.start + item.duration + 0.05) {
+        state.liveSeekJump = null;
+      }
+
+      state.liveChunksDone = chunkIndex + 1;
       await evictOldBuffer(sb, BUFFER_KEEP_BEHIND);
       if (!state.liveStarted) startLivePlayback();
       updateLiveBadge();
+      renderTimelineChunks();
+      updateTimelinePlayhead();
 
       if (hasDur) {
-        const doneMedia = chunk.start + chunk.duration;
+        const doneMedia = item.start + item.duration;
         const nextPct = Math.min(99, Math.round((doneMedia / duration) * 100));
-        const wall = Math.max(0.05, (Date.now() - state.liveStartWall) / 1000);
+        const wall = Math.max(0.05, (Date.now() - (state.liveRateBaseWall || state.liveStartWall)) / 1000);
+        const processed = Math.max(0, doneMedia - (state.liveRateBaseTime || 0));
+        const rate = processed > 0 ? processed / wall : 0;
         updateProgress(nextPct,
-          "Готово чанков: " + (i + 1) + "/" + plan.length + (state.liveStarted ? " · ▶ воспроизведение" : ""),
-          "Скорость транскода: " + (doneMedia / wall).toFixed(2) + "x realtime");
+          "Готово чанков: " + (chunkIndex + 1) + "/" + plan.length +
+            (state.liveStarted ? " · ▶ воспроизведение" : "") +
+            (state.liveSeekCount ? " · с " + formatTime(state.liveLastSeekTime) : ""),
+          rate > 0 ? "Скорость транскода: " + rate.toFixed(2) + "x realtime" : "");
       }
     }
 
@@ -956,8 +1715,14 @@ async function streamingPipeline(inputName, fileId) {
     } else {
       appendLog("[SP] LIVE-режим: воспроизведение не запустилось (autoplay заблокирован) (чанков: " + plan.length + ")");
     }
+    if (state.liveSeekCount) {
+      appendLog("[Seek] Итого перемоток: " + state.liveSeekCount + ", пропущено ≈" + state.liveSkippedSec.toFixed(1) + "с, перезапусков FFmpeg: " + state.liveRestartCount);
+    }
     hideLiveBadge();
     state.streaming = false; state.liveStarted = false;
+    state.liveActiveChunk = -1; state.liveCurrentItem = null; state.liveExecActive = false;
+    state.liveSeekTarget = null; state.liveSeekJump = null; state.livePendingPlaybackSeek = null;
+    renderTimelineChunks(); updateTimelinePlayhead();
     setStatus("ready", "✅ Стриминг завершён"); setupWebgl(); resetProgress();
     console.log("=== streamingPipeline SUCCESS ==="); appendLog("=== streamingPipeline SUCCESS ===");
     return true;
@@ -965,11 +1730,18 @@ async function streamingPipeline(inputName, fileId) {
     const cancelled = state.streamCancelled || (e && (e.message === "Остановлено" || e.name === "AbortError"));
     console.error("❌ streamingPipeline EXCEPTION:", e); appendLog("❌ streamingPipeline EXCEPTION: " + (e && e.message));
     if (e && e.stack && !cancelled) appendLog("STACK: " + e.stack);
+    if (state.liveRestartPromise) { try { await state.liveRestartPromise; } catch (_) {} }
     if (ms && ms.readyState === "open") { try { ms.endOfStream(); } catch (_) {} }
     // sourceUrl не отзываем, если воспроизведение уже началось: буферизованная часть остаётся доступной
     if (sourceUrl && !state.liveStarted) { try { URL.revokeObjectURL(sourceUrl); } catch (_) {} }
     state.streaming = false; state.liveStarted = false;
+    state.liveActiveChunk = -1; state.liveCurrentItem = null; state.liveExecActive = false;
+    state.liveSeekTarget = null; state.liveSeekJump = null; state.livePendingPlaybackSeek = null;
+    if (state.liveChunkStates) {
+      state.liveChunkStates = state.liveChunkStates.map((s) => (s === "active" || (cancelled && s === "skipped")) ? "pending" : s);
+    }
     hideLiveBadge();
+    renderTimelineChunks();
     if (cancelled) setStatus("ready", "⏹ Остановлено");
     else setStatus("error", "❌ Ошибка стриминга: " + e.message);
     return false;

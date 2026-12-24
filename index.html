@@ -11,7 +11,7 @@
   <div class="container">
     <header>
       <h1>🎬 WASM Video Player</h1>
-      <div class="subtitle">MKV · HEVC · AVI · MOV · WebM · MP4 · LIVE-транскод · GPU + WASM · <span id="app-version">v19.1</span></div>
+      <div class="subtitle">MKV · HEVC · AVI · MOV · WebM · MP4 · LIVE-транскод · Перемотка по чанкам · GPU + WASM · <span id="app-version">v20.0</span></div>
       <div id="status-bar" class="status loading">Загрузка...</div>
     </header>
 
@@ -41,6 +41,25 @@
         <h3>Ошибка декодирования</h3>
         <p>Попробуйте транскодировать через FFmpeg WASM</p>
         <button id="btn-decoder-ffmpeg" class="decoder-btn">🔄 Транскодировать</button>
+      </div>
+    </div>
+
+    <div id="live-timeline" class="live-timeline" style="display:none">
+      <div id="timeline-track" class="timeline-track" tabindex="0" role="slider" aria-label="Шкала времени: клик — перемотка (необработанный чанк начнёт транскодироваться с выбранного места), наведение — превью кадра" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+        <div id="timeline-chunks" class="timeline-chunks"></div>
+        <div id="timeline-hover-line" class="timeline-hover-line" style="display:none"></div>
+        <div id="timeline-playhead" class="timeline-playhead" style="left:0%"></div>
+      </div>
+      <div id="timeline-hint" class="timeline-hint">Клик по шкале — перемотка; необработанные чанки будут перекодированы с выбранного места</div>
+      <div id="timeline-preview" class="timeline-preview" style="display:none" aria-hidden="true">
+        <div class="timeline-preview-media">
+          <canvas id="timeline-preview-canvas" width="160" height="90"></canvas>
+          <div id="timeline-preview-placeholder" class="timeline-preview-placeholder">Превью…</div>
+        </div>
+        <div class="timeline-preview-info">
+          <span id="timeline-preview-time">00:00</span>
+          <span id="timeline-preview-meta"></span>
+        </div>
       </div>
     </div>
 
@@ -210,6 +229,7 @@
     <div style="position:absolute;left:-9999px;top:0;width:2px;height:2px;overflow:hidden;opacity:0;pointer-events:none" aria-hidden="true">
       <video id="export-video" crossorigin="anonymous" playsinline muted></video>
       <canvas id="export-canvas"></canvas>
+      <video id="preview-video" crossorigin="anonymous" playsinline muted preload="auto"></video>
     </div>
 
     <div id="result-panel" class="panel" style="display:none">
