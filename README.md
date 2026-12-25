@@ -2,7 +2,7 @@
 
 Универсальный браузерный видеоплеер на FFmpeg WASM. Поддерживает MKV, HEVC, AVI, MOV, WebM, MP4 и другие форматы через транскодирование прямо в браузере.
 
-🌐 **Живой сайт:** [https://andrewrush.github.io/wasm-video-player/](https://andrewrush.github.io/wasm-video-player/)
+🌐 **Демонстрация:** [https://andrewrush.github.io/wasm-video-player/](https://andrewrush.github.io/wasm-video-player/)
 
 ## Возможности
 
